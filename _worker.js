@@ -82,6 +82,38 @@ function recordRateHit(key, windowMs) {
   }
 }
 
+// Strict boolean parsing: "0"/"false"/"no"/"off" are OFF (never truthy).
+function parseBoolValue(value, fallback = false) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(v)) return true;
+    if (["0", "false", "no", "off", ""].includes(v)) return false;
+  }
+  return fallback;
+}
+
+// Body-size guard for public endpoints (admin content can be large, so
+// admin routes use a generous cap). Returns a 413 response or null.
+function bodyTooLarge(request, maxBytes) {
+  const len = Number(request.headers.get("Content-Length") || 0);
+  if (len > maxBytes) {
+    return json({ error: "অনুরোধটি অনেক বড়" }, 413);
+  }
+  return null;
+}
+
+// Returns a 429 response when the per-IP limit is hit, else records + null.
+function rateLimited(request, bucket, limit, windowMs) {
+  const key = bucket + ":" + clientIp(request);
+  if (rateLimitExceeded(key, limit, windowMs)) {
+    return json({ error: "অনেকবার চেষ্টা হয়েছে, কিছুক্ষণ পর আবার চেষ্টা করুন" }, 429);
+  }
+  recordRateHit(key, windowMs);
+  return null;
+}
+
 function sessionSecret(env) {
   // Prefer a dedicated SESSION_SECRET; fall back to ADMIN_SECRET so existing
   // deployments keep working. Never a hardcoded value: if neither env var is
@@ -183,7 +215,7 @@ async function requireUser(request, env) {
   if (!payload) return null;
   await ensureAuthColumns(env.DB);
   const user = (await env.DB.prepare(
-    "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version FROM users WHERE id = ?"
+    "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version, rating_clicked_at FROM users WHERE id = ?"
   ).bind(String(payload.sub)).first());
   if (!user) return null;
   if (Number(user.token_version || 0) !== Number(payload.tv || 0)) return null;
@@ -228,6 +260,9 @@ async function publicUser(env, user) {
   const out = { ...user };
   delete out.token_version;
   delete out.password_hash;
+  // Rating state for the app (boolean only, no timestamp exposed).
+  out.ratingClicked = !!user.rating_clicked_at;
+  delete out.rating_clicked_at;
   const avatarKey = String(user.avatar_r2_key || "");
   if (avatarKey && !avatarKey.startsWith("data:") && sessionSecret(env)) {
     out.avatarUrl = await signedFileUrl(env, avatarKey, SESSION_TTL_SECONDS);
@@ -368,6 +403,23 @@ async function ensurePushTable(db) {
       "CREATE INDEX IF NOT EXISTS idx_device_tokens_audience ON device_tokens(course_id, department_id, is_guest)"
     ).run();
   } catch { /* index may already exist */ }
+  // Audit-fix indexes (migration 0008 parity; additive only).
+  for (const sql of [
+    "CREATE INDEX IF NOT EXISTS idx_materials_subject_status ON materials(subject_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_material_chapters_material ON material_chapters(material_id, chapter_number)",
+    "CREATE INDEX IF NOT EXISTS idx_material_qa_pages_chapter ON material_qa_pages(chapter_id)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_questions_subject ON quiz_questions(subject_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notices_published ON notices(is_published, published_at)",
+    "CREATE INDEX IF NOT EXISTS idx_push_events_target ON push_events(target_type, target_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_device_tokens_updated ON device_tokens(updated_at)",
+    "CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_user_exam_results_user ON user_exam_results(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_error_reports_material ON error_reports(material_id)",
+    "CREATE INDEX IF NOT EXISTS idx_error_reports_user ON error_reports(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_content_unlocks_expires ON content_unlocks(expires_at)",
+  ]) {
+    try { await db.prepare(sql).run(); } catch { /* table/index may not exist yet */ }
+  }
   pushSchemaEnsured = true;
 }
 
@@ -380,7 +432,9 @@ function normalizeAudience(opts) {
       ? (String(opts.audienceCourseId || "").trim() || null) : null,
     audienceDepartmentId: type === "department" || type === "course_department"
       ? (String(opts.audienceDepartmentId || "").trim() || null) : null,
-    audienceYearNumber: type === "course_department" && Number(opts.audienceYearNumber) > 0
+    // Year applies to course and department audiences too:
+    // course+year means ONLY that year of that course.
+    audienceYearNumber: type !== "all" && Number(opts.audienceYearNumber) > 0
       ? Number(opts.audienceYearNumber) : null,
   };
 }
@@ -389,9 +443,21 @@ function normalizeAudience(opts) {
 // Guests (is_guest=1) always match: guest mode receives every update.
 function audienceTokenQuery(aud) {
   if (aud.audienceType === "course" && aud.audienceCourseId) {
+    if (aud.audienceYearNumber) {
+      return {
+        where: "(is_guest = 1 OR (course_id = ? AND year_number = ?))",
+        binds: [aud.audienceCourseId, aud.audienceYearNumber],
+      };
+    }
     return { where: "(is_guest = 1 OR course_id = ?)", binds: [aud.audienceCourseId] };
   }
   if (aud.audienceType === "department" && aud.audienceDepartmentId) {
+    if (aud.audienceYearNumber) {
+      return {
+        where: "(is_guest = 1 OR (department_id = ? AND year_number = ?))",
+        binds: [aud.audienceDepartmentId, aud.audienceYearNumber],
+      };
+    }
     return { where: "(is_guest = 1 OR department_id = ?)", binds: [aud.audienceDepartmentId] };
   }
   if (aud.audienceType === "course_department") {
@@ -469,10 +535,17 @@ async function sendFcmToAudience(env, event) {
     result.configured = true;
     await ensurePushTable(env.DB);
     const q = audienceTokenQuery(event);
-    const rows = await env.DB.prepare(
-      `SELECT token FROM device_tokens WHERE ${q.where} ORDER BY updated_at DESC LIMIT 500`
-    ).bind(...q.binds).all();
-    const tokens = (rows.results || []).map((r) => String(r.token)).filter(Boolean);
+    // Page through tokens (was capped at the newest 500 devices).
+    const tokens = [];
+    for (let offset = 0; offset < 5000; offset += 500) {
+      const rows = await env.DB.prepare(
+        `SELECT token FROM device_tokens WHERE ${q.where}
+         ORDER BY updated_at DESC LIMIT 500 OFFSET ?`
+      ).bind(...q.binds, offset).all();
+      const page = (rows.results || []).map((r) => String(r.token)).filter(Boolean);
+      tokens.push(...page);
+      if (page.length < 500) break;
+    }
     result.matched = tokens.length;
     if (!tokens.length) return result;
     const accessToken = await fcmAccessToken(sa);
@@ -488,17 +561,18 @@ async function sendFcmToAudience(env, event) {
           body: JSON.stringify({
             message: {
               token,
-              notification: { title: event.titleBn, body: event.bodyBn },
+              // Data-only: the app itself shows the notification, so the
+              // in-app on/off toggle and duplicate (FCM + polling) guard
+              // are respected. A notification block would bypass both.
               data: {
+                title: String(event.titleBn || ""),
+                body: String(event.bodyBn || ""),
                 event_id: String(event.id || ""),
                 event_type: String(event.eventType || "update"),
                 target_type: String(event.targetType || "notice"),
                 target_id: String(event.targetId || ""),
               },
-              android: {
-                priority: "HIGH",
-                notification: { channel_id: "nu_study_hub_updates" },
-              },
+              android: { priority: "HIGH" },
             },
           }),
         });
@@ -858,6 +932,9 @@ async function initAndSeedDatabase(db) {
     "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE password_resets ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE users ADD COLUMN rating_clicked_at TEXT",
+    "ALTER TABLE notices ADD COLUMN course_id TEXT",
+    "ALTER TABLE notices ADD COLUMN department_id TEXT",
+    "ALTER TABLE notices ADD COLUMN year_number INTEGER",
   ];
   for (const sql of safeAlters) {
     try { await db.prepare(sql).run(); } catch { /* column already exists */ }
@@ -925,6 +1002,8 @@ const V3_SETTING_DEFAULTS = {
   nu_notice_source_url: "https://www.nu.ac.bd/",
   // Internal bookkeeping (not exposed in admin settings UI):
   nu_notice_last_fetch_at: "",
+  nu_notice_fetch_fail_alert_at: "",
+  form_reminder_last_run_at: "",
 };
 
 let v3SchemaEnsured = false;
@@ -1018,7 +1097,10 @@ async function setSettings(env, values) {
 }
 
 function settingBool(settings, key) {
-  return String(settings?.[key] ?? V3_SETTING_DEFAULTS[key]) !== "0";
+  return parseBoolValue(
+    settings?.[key] ?? V3_SETTING_DEFAULTS[key],
+    parseBoolValue(V3_SETTING_DEFAULTS[key], false),
+  );
 }
 
 // Public app config. Unlock duration: ad_settings.unlock_duration_minutes is
@@ -1026,17 +1108,21 @@ function settingBool(settings, key) {
 // setting is kept in sync with it from both admin screens.
 async function publicAppConfig(env) {
   const settings = await getSettings(env);
-  let unlockHours = Number(settings.unlock_hours) > 0 ? Number(settings.unlock_hours) : 4;
+  let unlockMinutes = Number(settings.unlock_hours) > 0
+    ? Math.round(Number(settings.unlock_hours) * 60) : 240;
   try {
     const ad = await env.DB.prepare(
       "SELECT unlock_duration_minutes FROM ad_settings WHERE id = 1"
     ).first();
     if (ad && Number(ad.unlock_duration_minutes) > 0) {
-      unlockHours = Math.round((Number(ad.unlock_duration_minutes) / 60) * 100) / 100;
+      unlockMinutes = Math.round(Number(ad.unlock_duration_minutes));
     }
   } catch { /* ad_settings may not exist before init-db */ }
   return {
-    unlockHours,
+    // Exact minutes are the source of truth everywhere (app/web/server);
+    // unlockHours stays only for older app versions.
+    unlockMinutes,
+    unlockHours: Math.round((unlockMinutes / 60) * 100) / 100,
     errorReportEnabled: settingBool(settings, "error_report_enabled"),
     yearBadgeBook: settingBool(settings, "year_badge_book"),
     yearBadgeSuggestion: settingBool(settings, "year_badge_suggestion"),
@@ -1050,6 +1136,8 @@ function adminSettingsView(settings) {
   return {
     noticeReviewRequired: settingBool(settings, "notice_review_required"),
     unlockHours: Number(settings.unlock_hours) > 0 ? Number(settings.unlock_hours) : 4,
+    unlockMinutes: Number(settings.unlock_hours) > 0
+      ? Math.round(Number(settings.unlock_hours) * 60) : 240,
     errorReportEnabled: settingBool(settings, "error_report_enabled"),
     yearBadgeBook: settingBool(settings, "year_badge_book"),
     yearBadgeSuggestion: settingBool(settings, "year_badge_suggestion"),
@@ -1124,8 +1212,8 @@ function audienceFromRow(row) {
   if (courseId && departmentId) {
     return { audienceType: "course_department", audienceCourseId: courseId, audienceDepartmentId: departmentId, audienceYearNumber: yearNumber };
   }
-  if (courseId) return { audienceType: "course", audienceCourseId: courseId, audienceDepartmentId: null, audienceYearNumber: null };
-  if (departmentId) return { audienceType: "department", audienceCourseId: null, audienceDepartmentId: departmentId, audienceYearNumber: null };
+  if (courseId) return { audienceType: "course", audienceCourseId: courseId, audienceDepartmentId: null, audienceYearNumber: yearNumber };
+  if (departmentId) return { audienceType: "department", audienceCourseId: null, audienceDepartmentId: departmentId, audienceYearNumber: yearNumber };
   if (yearNumber) {
     return { audienceType: "course_department", audienceCourseId: null, audienceDepartmentId: null, audienceYearNumber: yearNumber };
   }
@@ -1295,7 +1383,7 @@ async function fetchNuNotices(env) {
           signal: controller.signal,
         });
         if (!res.ok) throw new Error("source HTTP " + res.status);
-        html = await res.text();
+        html = (await res.text()).slice(0, 2_000_000);
       } finally {
         clearTimeout(timer);
       }
@@ -1304,6 +1392,31 @@ async function fetchNuNotices(env) {
       await setSettings(env, {
         nu_notice_last_fetch_at: new Date(Date.now() - 50 * 60_000).toISOString(),
       }).catch(() => {});
+      // Alert Md. (email + admin alert row), throttled to once per 6 hours
+      // so a down NU site cannot spam him.
+      try {
+        const lastAlert = Date.parse(String(settings.nu_notice_fetch_fail_alert_at || ""));
+        if (!Number.isFinite(lastAlert) || Date.now() - lastAlert > 6 * 60 * 60_000) {
+          await setSettings(env, {
+            nu_notice_fetch_fail_alert_at: new Date().toISOString(),
+          });
+          await sendBrevoEmail(
+            env,
+            String(settings.admin_alert_email || ""),
+            "NU Study Hub — NU নোটিশ সংগ্রহ ব্যর্থ হচ্ছে",
+            `<div style="font-family:sans-serif;padding:16px">` +
+            `<h2>NU নোটিশ সংগ্রহ ব্যর্থ</h2>` +
+            `<p>উৎস: ${escapeHtmlText(sourceUrl)}</p>` +
+            `<p>ত্রুটি: ${escapeHtmlText(String(err?.message || err))}</p>` +
+            `<p>সিস্টেম নিজে আবার চেষ্টা করবে। বারবার হলে অ্যাডমিন প্যানেলে ` +
+            `নোটিশের উৎস URL যাচাই করুন।</p></div>`
+          );
+          await recordAdminAlert(
+            env, "⚠️ NU নোটিশ সংগ্রহ ব্যর্থ",
+            String(err?.message || err), null
+          );
+        }
+      } catch { /* alert is best-effort */ }
       return { ...summary, ok: false, error: String(err?.message || err) };
     }
 
@@ -1381,7 +1494,18 @@ async function maybeFetchNuNoticesOpportunistic(env, ctx) {
     const settings = await getSettings(env);
     const last = Date.parse(String(settings.nu_notice_last_fetch_at || ""));
     if (Number.isFinite(last) && Date.now() - last < 60 * 60_000) return false;
-    const job = fetchNuNotices(env).catch(() => null);
+    const job = (async () => {
+      await fetchNuNotices(env).catch(() => null);
+      // Form reminders also run opportunistically (no cron on Pages),
+      // at most once every 6 hours; each threshold still sends only once.
+      try {
+        const lastRun = Date.parse(String(settings.form_reminder_last_run_at || ""));
+        if (!Number.isFinite(lastRun) || Date.now() - lastRun > 6 * 60 * 60_000) {
+          await setSettings(env, { form_reminder_last_run_at: new Date().toISOString() });
+          await runFormReminders(env);
+        }
+      } catch { /* reminders are best-effort */ }
+    })();
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
     // Without waitUntil the promise still runs best-effort; it is not awaited
     // so the student response stays fast.
@@ -1561,6 +1685,19 @@ async function attachExamYears(env, material, qaPages) {
 }
 
 // ---------- Version 3 public API ----------
+let noticeAudienceEnsured = false;
+async function ensureNoticeAudienceColumns(env) {
+  if (noticeAudienceEnsured) return;
+  for (const sql of [
+    "ALTER TABLE notices ADD COLUMN course_id TEXT",
+    "ALTER TABLE notices ADD COLUMN department_id TEXT",
+    "ALTER TABLE notices ADD COLUMN year_number INTEGER",
+  ]) {
+    try { await env.DB.prepare(sql).run(); } catch { /* exists */ }
+  }
+  noticeAudienceEnsured = true;
+}
+
 function audienceWhereClause(url) {
   const courseId = String(url.searchParams.get("courseId") || "").trim();
   const departmentId = String(url.searchParams.get("departmentId") || "").trim();
@@ -1594,6 +1731,7 @@ async function handleV3PublicRoutes(request, env, path, url, ctx) {
 
   if (request.method === "GET" && path === "notices") {
     await ensureV3Schema(env);
+    await ensureNoticeAudienceColumns(env);
     // Background hourly NU check; response is not blocked.
     await maybeFetchNuNoticesOpportunistic(env, ctx);
     const aud = audienceWhereClause(url);
@@ -1605,16 +1743,16 @@ async function handleV3PublicRoutes(request, env, path, url, ctx) {
          ORDER BY COALESCE(published_at, created_at) DESC LIMIT 50`
       ).bind(...aud.binds).all(),
       env.DB.prepare(
-        `SELECT id, title_bn AS title, body_bn AS body, published_at
-         FROM notices WHERE is_published = 1
+        `SELECT id, title_bn AS title, body_bn AS body, published_at,
+                course_id, department_id, year_number
+         FROM notices WHERE is_published = 1${aud.where}
          ORDER BY published_at DESC LIMIT 50`
-      ).all().catch(() => ({ results: [] })),
+      ).bind(...aud.binds).all().catch(() => ({ results: [] })),
     ]);
     const notices = [
       ...(nuRows.results || []).map(publicNoticeView),
       ...(legacyRows.results || []).map((row) => publicNoticeView({
         ...row, source_url: null, category: "general",
-        course_id: null, department_id: null, year_number: null,
       })),
     ]
       .sort((a, b) => String(b.publishedAt || "").localeCompare(String(a.publishedAt || "")))
@@ -1671,6 +1809,8 @@ async function handleV3PublicRoutes(request, env, path, url, ctx) {
       return json({ error: "অনেকবার পাঠানো হয়েছে, কিছুক্ষণ পর আবার চেষ্টা করুন" }, 429);
     }
     recordRateHit(rlKey, 60 * 60_000);
+    const tooLarge = bodyTooLarge(request, 16384);
+    if (tooLarge) return tooLarge;
     const body = await request.json().catch(() => ({}));
     const question = truncateText(String(body.question || "").trim(), 1000);
     const reason = truncateText(String(body.reason || "").trim(), 200);
@@ -1685,8 +1825,8 @@ async function handleV3PublicRoutes(request, env, path, url, ctx) {
        VALUES (?, ?, ?, ?, ?, ?, ?, 'open')`
     ).bind(
       id,
-      String(body.materialId || "").trim() || null,
-      String(body.chapterId || "").trim() || null,
+      String(body.materialId || "").trim().slice(0, 128) || null,
+      String(body.chapterId || "").trim().slice(0, 128) || null,
       question, reason, details,
       authUser ? String(authUser.id) : null
     ).run();
@@ -1739,11 +1879,18 @@ async function handleV3AdminRoutes(request, env, path, url) {
       ["yearBadgeSuggestion", "year_badge_suggestion"],
     ];
     for (const [camel, snake] of boolFields) {
-      if (camel in body) updates[snake] = body[camel] ? "1" : "0";
-      else if (snake in body) updates[snake] = body[snake] ? "1" : "0";
+      if (camel in body) updates[snake] = parseBoolValue(body[camel]) ? "1" : "0";
+      else if (snake in body) updates[snake] = parseBoolValue(body[snake]) ? "1" : "0";
     }
     let unlockHours = null;
-    if ("unlockHours" in body || "unlock_hours" in body) {
+    if ("unlockMinutes" in body || "unlock_minutes" in body) {
+      const mins = Number(body.unlockMinutes ?? body.unlock_minutes);
+      if (!(mins >= 1) || mins > 168 * 60) {
+        return json({ error: "আনলক সময় ১ মিনিট থেকে ১৬৮ ঘণ্টার মধ্যে দিন" }, 400);
+      }
+      unlockHours = Math.round(mins) / 60;
+      updates.unlock_hours = String(unlockHours);
+    } else if ("unlockHours" in body || "unlock_hours" in body) {
       unlockHours = Number(body.unlockHours ?? body.unlock_hours);
       if (!(unlockHours > 0) || unlockHours > 168) {
         return json({ error: "আনলক সময় ১ থেকে ১৬৮ ঘণ্টার মধ্যে দিন" }, 400);
@@ -1794,10 +1941,14 @@ async function handleV3AdminRoutes(request, env, path, url) {
     const status = String(url.searchParams.get("status") || "").trim();
     const where = ["draft", "published", "rejected"].includes(status)
       ? "WHERE status = ?" : "";
+    const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 500);
+    const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
     const stmt = env.DB.prepare(
-      `SELECT * FROM nu_notices ${where} ORDER BY created_at DESC LIMIT 100`
+      `SELECT * FROM nu_notices ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`
     );
-    const rows = where ? await stmt.bind(status).all() : await stmt.all();
+    const rows = where
+      ? await stmt.bind(status, limit, offset).all()
+      : await stmt.bind(limit, offset).all();
     return json({ ok: true, notices: (rows.results || []).map(adminNoticeView) });
   }
 
@@ -1853,6 +2004,13 @@ async function handleV3AdminRoutes(request, env, path, url) {
     const existing = await env.DB.prepare("SELECT * FROM nu_notices WHERE id = ?")
       .bind(id).first();
     if (!existing) return json({ error: "নোটিশ পাওয়া যায়নি" }, 404);
+    // Status guard: re-approving a published notice must not push again.
+    if (existing.status === "published") {
+      return json({ ok: true, id, status: "published", alreadyPublished: true });
+    }
+    if (existing.status !== "draft") {
+      return json({ error: "এই নোটিশটি খসড়া অবস্থায় নেই" }, 409);
+    }
     const body = await request.json().catch(() => ({}));
     const notice = { ...existing };
     if ("title" in body && String(body.title || "").trim()) {
@@ -1879,6 +2037,19 @@ async function handleV3AdminRoutes(request, env, path, url) {
     ).run();
     await pushForNotice(env, notice);
     return json({ ok: true, id, status: "published" });
+  }
+
+  const unpublishMatch = path.match(/^admin\/nu-notices\/([^/]+)\/unpublish$/);
+  if (unpublishMatch && request.method === "POST") {
+    await ensureV3Schema(env);
+    const id = decodeURIComponent(unpublishMatch[1]);
+    const res = await env.DB.prepare(
+      "UPDATE nu_notices SET status = 'draft', published_at = NULL WHERE id = ? AND status = 'published'"
+    ).bind(id).run();
+    if (!res.meta?.changes) {
+      return json({ error: "প্রকাশিত নোটিশ পাওয়া যায়নি" }, 404);
+    }
+    return json({ ok: true, id, status: "draft" });
   }
 
   const rejectMatch = path.match(/^admin\/nu-notices\/([^/]+)\/reject$/);
@@ -2414,6 +2585,7 @@ const ADMIN_V3_SCRIPT = `(function () {
       "</div>" +
       '<div style="font-size:14px;font-weight:700;line-height:1.5;">' + esc(n.title) + "</div>" +
       (n.sourceUrl ? '<a href="' + esc(n.sourceUrl) + '" target="_blank" rel="noopener" style="font-size:12.5px;color:#2563eb;word-break:break-all;">🔗 মূল নোটিশ</a>' : "") +
+      '<div><button class="btn-outline" style="padding:5px 10px;font-size:12px;" onclick="v3UnpublishNotice(\'' + esc(n.id) + '\')">↩️ প্রকাশ বন্ধ করুন (খসড়ায় ফেরত)</button></div>' +
     "</div>";
   }
 
@@ -2477,6 +2649,14 @@ const ADMIN_V3_SCRIPT = `(function () {
       await v3Api("/api/admin/nu-notices/" + encodeURIComponent(id) + "/reject", { method: "POST", body: {} });
       await v3LoadNotices();
     } catch (err) { v3Status("v3n-status-" + id, "⚠️ " + err.message, true); }
+  };
+  window.v3UnpublishNotice = async function (id) {
+    if (!confirm("এই নোটিশের প্রকাশ বন্ধ করবেন? ছাত্ররা আর এটি দেখতে পাবে না, খসড়ায় ফিরে যাবে।")) return;
+    try {
+      await v3Api("/api/admin/nu-notices/" + encodeURIComponent(id) + "/unpublish", { method: "POST", body: {} });
+      v3Status("v3FetchStatus", "✅ নোটিশের প্রকাশ বন্ধ হয়েছে।");
+      await v3LoadNotices();
+    } catch (err) { v3Status("v3FetchStatus", "⚠️ " + err.message, true); }
   };
   window.v3ManualNotice = async function () {
     var title = v3El("v3mTitle").value.trim();
@@ -2722,6 +2902,9 @@ async function handleApi(request, env, ctx) {
 
   // ---------- PUBLIC BOOTSTRAP & CATALOG ----------
   if (request.method === "GET" && path === "bootstrap") {
+    // Web/app use also keeps NU notice collection regular (not app-only).
+    await maybeFetchNuNoticesOpportunistic(env, ctx).catch(() => {});
+    await ensureNoticeAudienceColumns(env).catch(() => {});
     let adPre = null;
     try {
       adPre = (await env.DB.prepare("SELECT demo_cleared FROM ad_settings WHERE id = 1").first());
@@ -2753,9 +2936,19 @@ async function handleApi(request, env, ctx) {
            WHERE m.is_published = 1 AND COALESCE(NULLIF(TRIM(m.status), ''), 'published') = 'published'
            ORDER BY m.created_at DESC`
         ).all(),
-        env.DB.prepare(
-          "SELECT * FROM notices WHERE is_published = 1 ORDER BY published_at DESC"
-        ).all(),
+        (async () => {
+          // Targeted legacy notices only for their audience. Guests pass
+          // guest=1 (receive all); signed-in app passes its scope; a bare
+          // request (web/API) gets only all-audience notices.
+          const isGuestReq = url.searchParams.get("guest") === "1";
+          const aud = audienceWhereClause(url);
+          const scoped = aud.binds.length > 0;
+          const where = isGuestReq ? "" : (scoped ? aud.where : " AND course_id IS NULL AND department_id IS NULL AND year_number IS NULL");
+          const stmt = env.DB.prepare(
+            `SELECT * FROM notices WHERE is_published = 1${where} ORDER BY published_at DESC LIMIT 50`
+          );
+          return scoped && !isGuestReq ? stmt.bind(...aud.binds).all() : stmt.all();
+        })().catch(() => ({ results: [] })),
         env.DB.prepare("SELECT * FROM ad_settings WHERE id = 1").first(),
       ]);
 
@@ -2802,8 +2995,20 @@ async function handleApi(request, env, ctx) {
   // ---------- CLAIM AD-UNLOCK (rewarded ad completed in app) ----------
   const unlockMatch = path.match(/^materials\/([^/]+)\/unlock$/);
   if (request.method === "POST" && unlockMatch) {
-    const authUser = await requireUser(request, env);
-    if (!authUser) return json({ error: "আনলক করতে লগইন প্রয়োজন" }, 401);
+    const limited = rateLimited(request, "unlock", 60, 60 * 60_000);
+    if (limited) return limited;
+    const tooLarge = bodyTooLarge(request, 4096);
+    if (tooLarge) return tooLarge;
+    const authUser = await requireUser(request, env).catch(() => null);
+    const body = await request.json().catch(() => ({}));
+    // Guest claim preparation: a stable per-install device id lets guest
+    // unlocks be recorded too (enforcement itself stays OFF until Md.
+    // decides; see ENFORCE_CONTENT_ACCESS).
+    const deviceId = String(body.deviceId || request.headers.get("X-Device-Id") || "")
+      .trim().slice(0, 128);
+    const unlockOwner = authUser ? String(authUser.id)
+      : (deviceId ? "device:" + deviceId : null);
+    if (!unlockOwner) return json({ error: "আনলক করতে লগইন প্রয়োজন" }, 401);
     const materialId = decodeURIComponent(unlockMatch[1]);
     const material = await env.DB.prepare(
       "SELECT id, access_type FROM materials WHERE id = ? AND is_published = 1"
@@ -2824,7 +3029,7 @@ async function handleApi(request, env, ctx) {
        VALUES (?, ?, datetime('now'), datetime('now', '+' || ? || ' minutes'))
        ON CONFLICT(user_id, material_id) DO UPDATE SET
          unlocked_at = excluded.unlocked_at, expires_at = excluded.expires_at`
-    ).bind(String(authUser.id), materialId, unlockMinutes).run();
+    ).bind(unlockOwner, materialId, unlockMinutes).run();
     return json({ ok: true, unlockMinutes });
   }
 
@@ -2844,10 +3049,13 @@ async function handleApi(request, env, ctx) {
     const enforceAccess = String(env.ENFORCE_CONTENT_ACCESS || "") === "1";
     const isPremium = String(material.access_type || "free") !== "free";
     if (enforceAccess && isPremium && !adminPreview) {
-      const authUser = await requireUser(request, env);
+      const authUser = await requireUser(request, env).catch(() => null);
+      const deviceId = String(request.headers.get("X-Device-Id") || "").trim().slice(0, 128);
       const unlocked = authUser
         ? await hasValidContentUnlock(env, authUser.id, materialId)
-        : false;
+        : (deviceId
+          ? await hasValidContentUnlock(env, "device:" + deviceId, materialId)
+          : false);
       if (!unlocked) {
         const lockedMaterial = { ...material };
         delete lockedMaterial.cover_r2_key;
@@ -2900,7 +3108,8 @@ async function handleApi(request, env, ctx) {
       ).bind(material.subject_id).all();
       safeMaterial.offerings = offRes.results || [];
     } catch { safeMaterial.offerings = []; }
-    const cacheSeconds = (adminPreview || isPremium) ? 0 : 180;
+    // Answers are in this response: never public-cache it.
+    const cacheSeconds = 0;
 
     return json(
       {
@@ -2916,6 +3125,8 @@ async function handleApi(request, env, ctx) {
 
   const dlMatch = path.match(/^materials\/([^/]+)\/download$/);
   if (request.method === "POST" && dlMatch) {
+    const limited = rateLimited(request, "download", 120, 60 * 60_000);
+    if (limited) return limited;
     const materialId = decodeURIComponent(dlMatch[1]);
     const dlRes = await env.DB.prepare(
       "UPDATE materials SET download_count = download_count + 1 WHERE id = ? AND is_published = 1 AND COALESCE(NULLIF(TRIM(status), ''), 'published') = 'published'"
@@ -2942,11 +3153,22 @@ async function handleApi(request, env, ctx) {
   // App sends its FCM token + saved course/department/year (or guest flag).
   // A signed-in user's profile on the server wins over client-sent values.
   if (request.method === "POST" && path === "device-token") {
+    const limited = rateLimited(request, "device-token", 30, 60 * 60_000);
+    if (limited) return limited;
+    const tooLarge = bodyTooLarge(request, 4096);
+    if (tooLarge) return tooLarge;
     const body = await request.json().catch(() => ({}));
     const token = String(body.token || "").trim();
     if (!token || token.length > 512) return json({ error: "Invalid token" }, 400);
     await ensurePushTable(env.DB);
     const authUser = await requireUser(request, env).catch(() => null);
+    // A guest request must not steal a token row owned by a signed-in user.
+    if (!authUser) {
+      const existing = await env.DB.prepare(
+        "SELECT user_id FROM device_tokens WHERE token = ?"
+      ).bind(token).first().catch(() => null);
+      if (existing?.user_id) return json({ ok: true, isGuest: false });
+    }
     const isGuest = authUser ? 0 : 1;
     const courseId = authUser ? authUser.course_id : (String(body.courseId || "").trim() || null);
     const departmentId = authUser ? authUser.department_id : (String(body.departmentId || "").trim() || null);
@@ -2992,14 +3214,16 @@ async function handleApi(request, env, ctx) {
     if (!isGuest) {
       where = `(COALESCE(audience_type, 'all') <> 'admin' AND (
         COALESCE(audience_type, 'all') = 'all'
-        OR (audience_type = 'course' AND (audience_course_id IS NULL OR audience_course_id = ?))
-        OR (audience_type = 'department' AND (audience_department_id IS NULL OR audience_department_id = ?))
+        OR (audience_type = 'course' AND (audience_course_id IS NULL OR audience_course_id = ?)
+            AND (audience_year_number IS NULL OR audience_year_number = ?))
+        OR (audience_type = 'department' AND (audience_department_id IS NULL OR audience_department_id = ?)
+            AND (audience_year_number IS NULL OR audience_year_number = ?))
         OR (audience_type = 'course_department'
             AND (audience_course_id IS NULL OR audience_course_id = ?)
             AND (audience_department_id IS NULL OR audience_department_id = ?)
             AND (audience_year_number IS NULL OR audience_year_number = ?))
       ))`;
-      binds.push(courseId, departmentId, courseId, departmentId, yearNumber);
+      binds.push(courseId, yearNumber, departmentId, yearNumber, courseId, departmentId, yearNumber);
     }
     const rows = await env.DB.prepare(
       `SELECT id, title_bn, body_bn, event_type, target_type, target_id,
@@ -3154,7 +3378,7 @@ async function handleApi(request, env, ctx) {
     }
     await ensureAuthColumns(env.DB);
     const user = await env.DB.prepare(
-      "SELECT id, full_name, email, password_hash, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version FROM users WHERE email = ?"
+      "SELECT id, full_name, email, password_hash, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version, rating_clicked_at FROM users WHERE email = ?"
     )
       .bind(email)
       .first();
@@ -3224,13 +3448,13 @@ async function handleApi(request, env, ctx) {
 
     await ensureAuthColumns(env.DB);
     let user = await env.DB.prepare(
-      "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version, google_sub FROM users WHERE google_sub = ?"
+      "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version, rating_clicked_at, google_sub FROM users WHERE google_sub = ?"
     )
       .bind(googleSub)
       .first();
     if (!user) {
       user = await env.DB.prepare(
-        "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version, google_sub FROM users WHERE email = ?"
+        "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version, rating_clicked_at, google_sub FROM users WHERE email = ?"
       )
         .bind(email)
         .first();
@@ -3292,7 +3516,7 @@ async function handleApi(request, env, ctx) {
       .run();
 
     const updated = await env.DB.prepare(
-      "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version FROM users WHERE id = ?"
+      "SELECT id, full_name, email, course_id, department_id, year_number, avatar_r2_key, profile_completed, role, token_version, rating_clicked_at FROM users WHERE id = ?"
     )
       .bind(authUser.id)
       .first();
@@ -3322,6 +3546,12 @@ async function handleApi(request, env, ctx) {
     try {
       await env.DB.prepare("DELETE FROM password_resets WHERE email = ?").bind(authUser.email).run();
     } catch { /* ignore */ }
+    // Push tokens + error reports belong to the account too.
+    for (const tbl of ["device_tokens", "error_reports"]) {
+      try {
+        await env.DB.prepare(`DELETE FROM ${tbl} WHERE user_id = ?`).bind(authUser.id).run();
+      } catch { /* table may not exist on very old DBs */ }
+    }
     await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(authUser.id).run();
     if (avatarKey && !avatarKey.startsWith("data:") && env.STORAGE_BUCKET) {
       try { await env.STORAGE_BUCKET.delete(avatarKey); } catch { /* best effort */ }
@@ -3819,7 +4049,8 @@ async function handleApi(request, env, ctx) {
           audienceDepartmentId: primaryOffering.departmentId,
           audienceYearNumber: primaryOffering.yearNumber,
           env,
-          throttleSeconds: existingMat && wasPublished ? 60 : 0,
+          // Edit of an already-published material: at most one push/hour.
+          throttleSeconds: existingMat && wasPublished ? 3600 : 0,
         });
       }
       return json({ ok: true, id, subjectId, status, accessType, warning: subjectWarning || undefined });
@@ -3870,7 +4101,8 @@ async function handleApi(request, env, ctx) {
 
       if (body.skipPush !== true) {
         const matInfo = await env.DB.prepare(
-          `SELECT m.title_bn as mat_title, m.category, s.title_bn as sub_title,
+          `SELECT m.title_bn as mat_title, m.category, m.status as mat_status,
+                  m.is_published as mat_published, s.title_bn as sub_title,
                   s.course_id as sub_course_id, s.department_id as sub_department_id,
                   s.year_number as sub_year_number
            FROM materials m LEFT JOIN subjects s ON s.id = m.subject_id
@@ -3879,6 +4111,9 @@ async function handleApi(request, env, ctx) {
           .bind(materialId)
           .first();
         const chTitle = String(body.titleBn || "").trim();
+        // Draft/archived material chapter saves never push.
+        const matPublished = matInfo &&
+          materialStatusOf({ status: matInfo.mat_status, is_published: matInfo.mat_published }) === "published";
         const isPastQ = String(matInfo?.category || "") === "past_question";
         const secLabel = body.sectionPart ? SECTION_PUSH_LABELS[String(body.sectionPart)] || "" : "";
         const titleBn = isPastQ
@@ -3887,7 +4122,7 @@ async function handleApi(request, env, ctx) {
         const bodyParts = [matInfo?.sub_title, matInfo?.mat_title, secLabel]
           .map((v) => String(v || "").trim())
           .filter(Boolean);
-        await emitPushNotification(env.DB, {
+        if (matPublished) await emitPushNotification(env.DB, {
           titleBn,
           bodyBn: bodyParts.length ? bodyParts.join(" • ") : `${chTitle} এখন অ্যাপে যুক্ত হয়েছে।`,
           eventType: isPastQ ? "past_question" : "qa_update",
@@ -3898,7 +4133,7 @@ async function handleApi(request, env, ctx) {
           audienceDepartmentId: matInfo?.sub_department_id || null,
           audienceYearNumber: matInfo?.sub_year_number || null,
           env,
-          throttleSeconds: isNewChapter ? 0 : 45,
+          throttleSeconds: isNewChapter ? 0 : 3600,
         });
       }
       return json({ ok: true, chapterId });
@@ -3991,10 +4226,25 @@ async function handleApi(request, env, ctx) {
         throttleSeconds: 0,
       });
       if (alsoNotice && pushId) {
+        // Targeted push saved as a notice stays visible ONLY to its
+        // audience (course/department/year columns); "all" stays public.
+        await ensureNoticeAudienceColumns(env);
+        const aud = normalizeAudience({
+          audienceType,
+          audienceCourseId: body.audienceCourseId || null,
+          audienceDepartmentId: body.audienceDepartmentId || null,
+          audienceYearNumber: body.audienceYearNumber || null,
+        });
         await env.DB.prepare(
-          "INSERT INTO notices (id, title_bn, body_bn, image_r2_key, is_published) VALUES (?, ?, ?, NULL, 1)"
+          `INSERT INTO notices
+             (id, title_bn, body_bn, image_r2_key, is_published,
+              course_id, department_id, year_number)
+           VALUES (?, ?, ?, NULL, 1, ?, ?, ?)`
         )
-          .bind(pushId, finalTitle, finalBody)
+          .bind(
+            pushId, finalTitle, finalBody,
+            aud.audienceCourseId, aud.audienceDepartmentId, aud.audienceYearNumber
+          )
           .run();
       }
       return json({ ok: true, id: pushId, alsoSavedNotice: alsoNotice, audienceType, fcm: pushResult.fcm || null });
@@ -4172,7 +4422,7 @@ async function handleApi(request, env, ctx) {
         .bind(subjectId)
         .first();
       const subTitle = String(subRow?.title_bn || "").trim();
-      await emitPushNotification(env.DB, {
+      if (body.skipPush !== true) await emitPushNotification(env.DB, {
         titleBn: "🏆 ফাইনাল / প্রস্তুতিমূলক টেস্ট আপডেট",
         bodyBn: `${subTitle ? subTitle + " — " : ""}নতুন MCQ প্রশ্ন যুক্ত হয়েছে।`,
         eventType: "quiz",
@@ -4183,7 +4433,7 @@ async function handleApi(request, env, ctx) {
         audienceDepartmentId: subRow?.department_id || null,
         audienceYearNumber: subRow?.year_number || null,
         env,
-        throttleSeconds: 45,
+        throttleSeconds: 3600,
       });
       return json({ ok: true, id, subjectId });
     }
@@ -4286,7 +4536,7 @@ async function handleApi(request, env, ctx) {
       const delUserRow = await env.DB.prepare(
         "SELECT email, avatar_r2_key FROM users WHERE id = ?"
       ).bind(delUserId).first();
-      for (const tbl of ["user_exam_results", "content_unlocks"]) {
+      for (const tbl of ["user_exam_results", "content_unlocks", "device_tokens", "error_reports"]) {
         try {
           await env.DB.prepare(`DELETE FROM ${tbl} WHERE user_id = ?`).bind(delUserId).run();
         } catch { /* table may not exist on very old DBs */ }
@@ -4309,6 +4559,21 @@ async function handleApi(request, env, ctx) {
 
     if (request.method === "PUT" && path === "admin/ad-settings") {
       const body = (await request.json());
+      // Validation: negative/zero durations are rejected, not stored.
+      if ("unlockDurationMinutes" in body &&
+          !(Number(body.unlockDurationMinutes) >= 1 && Number(body.unlockDurationMinutes) <= 168 * 60)) {
+        return json({ error: "আনলক সময় ১ মিনিট থেকে ১৬৮ ঘণ্টার মধ্যে দিন" }, 400);
+      }
+      if ("adDurationSeconds" in body &&
+          !(Number(body.adDurationSeconds) >= 0 && Number(body.adDurationSeconds) <= 600)) {
+        return json({ error: "বিজ্ঞাপনের সময় সঠিকভাবে দিন" }, 400);
+      }
+      // Partial update safety: fields not sent keep their stored values.
+      const currentAd = await env.DB.prepare(
+        "SELECT * FROM ad_settings WHERE id = 1"
+      ).first().catch(() => null);
+      const pick = (camel, snake, fallback) =>
+        (camel in body ? body[camel] : (currentAd ? currentAd[snake] : fallback));
       try {
         await env.DB.prepare("ALTER TABLE ad_settings ADD COLUMN google_web_client_id TEXT NOT NULL DEFAULT ''").run();
       } catch { /* column already exists */ }
@@ -4332,26 +4597,26 @@ async function handleApi(request, env, ctx) {
          WHERE id = 1`
       )
         .bind(
-          body.adsEnabled ? 1 : 0,
-          String(body.admobAppId || ""),
-          String(body.rewardedUnitId || ""),
-          String(body.bannerUnitId || ""),
-          Number(body.adDurationSeconds || 30),
-          Number(body.unlockDurationMinutes || 240),
-          body.webAdsEnabled ? 1 : 0,
-          /^https:\/\//i.test(String(body.adsterraSmartlink || "").trim())
-            ? String(body.adsterraSmartlink).trim()
+          parseBoolValue(pick("adsEnabled", "ads_enabled", 1)) ? 1 : 0,
+          String(pick("admobAppId", "admob_app_id", "") || ""),
+          String(pick("rewardedUnitId", "rewarded_unit_id", "") || ""),
+          String(pick("bannerUnitId", "banner_unit_id", "") || ""),
+          Number(pick("adDurationSeconds", "ad_duration_seconds", 30) || 30),
+          Number(pick("unlockDurationMinutes", "unlock_duration_minutes", 240) || 240),
+          parseBoolValue(pick("webAdsEnabled", "web_ads_enabled", 1)) ? 1 : 0,
+          /^https:\/\//i.test(String(pick("adsterraSmartlink", "adsterra_smartlink", "") || "").trim())
+            ? String(pick("adsterraSmartlink", "adsterra_smartlink", "")).trim()
             : "",
           "", // raw ad HTML disabled for XSS safety (Phase 1)
-          String(body.appLogoR2Key || ""),
-          String(body.googleWebClientId || "").trim(),
-          body.hidePartAAnswers === false ? 0 : 1
+          String(pick("appLogoR2Key", "app_logo_r2_key", "") || ""),
+          String(pick("googleWebClientId", "google_web_client_id", "") || "").trim(),
+          parseBoolValue(pick("hidePartAAnswers", "hide_part_a_answers", 1), true) ? 1 : 0
         )
         .run();
       // Keep the V3 unlock_hours setting in sync with ad_settings.
       try {
         await setSettings(env, {
-          unlock_hours: String(Math.round((Number(body.unlockDurationMinutes || 240) / 60) * 100) / 100),
+          unlock_hours: String(Math.round((Number(pick("unlockDurationMinutes", "unlock_duration_minutes", 240) || 240) / 60) * 100) / 100),
         });
       } catch { /* settings sync is best-effort */ }
       return json({ ok: true });
@@ -4390,7 +4655,7 @@ function renderStudentHtml() {
 // Public Play Store compliance pages. Support email set (nustudyhub360@gmail.com); re-check before
 // replaced with the real support address before Play submission.
 const LEGAL_PAGES = {
-  "/privacy": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>গোপনীয়তা নীতি — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>গোপনীয়তা নীতি (Privacy Policy)</h1>\n<p class=\"muted\">সর্বশেষ হালনাগাদ: ডিসেম্বর ২০২৬ · Last updated: December 2026</p>\n<p>NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের শিক্ষার্থীদের পড়াশোনায় সাহায্যের জন্য তৈরি একটি স্বাধীন অ্যাপ। এই নীতিতে আমরা কী তথ্য সংগ্রহ করি, কেন করি এবং আপনার অধিকার কী, তা বলা হয়েছে।</p>\n<h2>আমরা যে তথ্য সংগ্রহ করি</h2>\n<ul>\n<li><b>অ্যাকাউন্ট তথ্য:</b> নাম, ইমেইল ঠিকানা, পাসওয়ার্ডের নিরাপদ হ্যাশ (আসল পাসওয়ার্ড আমরা দেখতে পাই না), Google দিয়ে লগইন করলে Google অ্যাকাউন্টের পরিচয় নম্বর।</li>\n<li><b>শিক্ষা তথ্য:</b> কোর্স, বিভাগ, বর্ষ, প্রোফাইল ছবি (আপনি আপলোড করলে), পরীক্ষা/মডেল টেস্টের ফলাফল।</li>\n<li><b>ডিভাইসে থাকা তথ্য:</b> পড়ার অগ্রগতি ও ক্যাশ আপনার ফোনে থাকে; বিজ্ঞাপন দেখে আনলক করার অবস্থা ও পরীক্ষার ফলাফল আমাদের সার্ভারে সংরক্ষিত হয়।</li>\n<li><b>বিজ্ঞাপন তথ্য:</b> Google AdMob বিজ্ঞাপন দেখানোর জন্য Advertising ID, IP থেকে আনুমানিক অবস্থান, অ্যাপ ব্যবহারের তথ্য ও ডিভাইস/ডায়াগনস্টিক তথ্য সংগ্রহ করতে পারে।</li>\n<li><b>কারিগরি তথ্য:</b> সার্ভার লগে IP ঠিকানা ও অনুরোধের সময় থাকতে পারে (Cloudflare)।</li>\n</ul>\n<h2>তথ্য ব্যবহারের উদ্দেশ্য</h2>\n<p>অ্যাকাউন্ট চালানো, আপনার কোর্স অনুযায়ী কন্টেন্ট দেখানো, পরীক্ষার ফল সংরক্ষণ, পাসওয়ার্ড রিসেটের OTP পাঠানো, নোটিশ পাঠানো এবং বিজ্ঞাপনের মাধ্যমে ফ্রি সেবা চালিয়ে যাওয়া। আমরা আপনার ব্যক্তিগত তথ্য বিক্রি করি না।</p>\n<h2>তৃতীয় পক্ষের সেবা</h2>\n<ul>\n<li><b>Google AdMob:</b> বিজ্ঞাপন ও সম্মতি (consent) ব্যবস্থাপনা।</li>\n<li><b>Google Sign-In:</b> Google দিয়ে লগইনের জন্য।</li>\n<li><b>Brevo:</b> OTP/পাসওয়ার্ড রিসেট ইমেইল পাঠানোর জন্য (আপনার নাম ও ইমেইল ঠিকানা)।</li>\n<li><b>Cloudflare:</b> হোস্টিং, ডাটাবেস (D1) ও ফাইল সংরক্ষণ (R2)।</li>\n</ul>\n<h2>তথ্য সংরক্ষণ ও মুছে ফেলা</h2>\n<p>অ্যাকাউন্ট থাকা পর্যন্ত তথ্য রাখা হয়। আপনি যেকোনো সময় অ্যাপের প্রোফাইল থেকে অথবা <a href=\"/delete-account\">অ্যাকাউন্ট মোছার পেজ</a> থেকে অ্যাকাউন্ট ও সংশ্লিষ্ট তথ্য স্থায়ীভাবে মুছে ফেলতে পারেন।</p>\n<h2>শিশুদের গোপনীয়তা</h2>\n<p>এই অ্যাপ বিশ্ববিদ্যালয় পর্যায়ের শিক্ষার্থীদের জন্য; ১৩ বছরের কম বয়সীদের জন্য নয়।</p>\n<h2>যোগাযোগ</h2>\n<p>গোপনীয়তা সংক্রান্ত প্রশ্নে যোগাযোগ: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Privacy Policy</h1>\n<p class=\"muted\">Last updated: December 2026</p>\n<p>NU Study Hub is an independent app made to help students of the National University of Bangladesh with their studies. This policy explains what information we collect, why we collect it, and what your rights are.</p>\n<h2>Information we collect</h2>\n<ul>\n<li><b>Account information:</b> your name, email address, a secure hash of your password (we cannot see your actual password), and, if you log in with Google, your Google account ID.</li>\n<li><b>Study information:</b> your course, department, year, profile photo (if you upload one), and exam/model test results.</li>\n<li><b>Information kept on your device:</b> your reading progress and cache stay on your phone; your ad-unlock status and exam results are stored on our server.</li>\n<li><b>Advertising information:</b> Google AdMob may collect your Advertising ID, approximate location derived from your IP address, app-usage information, and device/diagnostic information in order to show ads.</li>\n<li><b>Technical information:</b> server logs may contain your IP address and the time of requests (Cloudflare).</li>\n</ul>\n<h2>How we use information</h2>\n<p>To run your account, show content for your course, save your exam results, send password-reset OTPs, send notices, and keep the service free through advertising. We do not sell your personal information.</p>\n<h2>Third-party services</h2>\n<ul>\n<li><b>Google AdMob:</b> advertising and consent management.</li>\n<li><b>Google Sign-In:</b> for logging in with Google.</li>\n<li><b>Brevo:</b> for sending OTP/password-reset emails (your name and email address).</li>\n<li><b>Cloudflare:</b> hosting, database (D1), and file storage (R2).</li>\n</ul>\n<h2>Data retention and deletion</h2>\n<p>Your information is kept for as long as your account exists. You can permanently delete your account and its associated information at any time from your profile in the app or from the <a href=\"/delete-account\">account deletion page</a>.</p>\n<h2>Children's privacy</h2>\n<p>This app is for university-level students; it is not intended for children under 13.</p>\n<h2>Contact</h2>\n<p>For privacy-related questions, contact: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
+  "/privacy": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>গোপনীয়তা নীতি — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>গোপনীয়তা নীতি (Privacy Policy)</h1>\n<p class=\"muted\">সর্বশেষ হালনাগাদ: ডিসেম্বর ২০২৬ · Last updated: December 2026</p>\n<p>NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের শিক্ষার্থীদের পড়াশোনায় সাহায্যের জন্য তৈরি একটি স্বাধীন অ্যাপ। এই নীতিতে আমরা কী তথ্য সংগ্রহ করি, কেন করি এবং আপনার অধিকার কী, তা বলা হয়েছে।</p>\n<h2>আমরা যে তথ্য সংগ্রহ করি</h2>\n<ul>\n<li><b>অ্যাকাউন্ট তথ্য:</b> নাম, ইমেইল ঠিকানা, পাসওয়ার্ডের নিরাপদ হ্যাশ (আসল পাসওয়ার্ড আমরা দেখতে পাই না), Google দিয়ে লগইন করলে Google অ্যাকাউন্টের পরিচয় নম্বর।</li>\n<li><b>শিক্ষা তথ্য:</b> কোর্স, বিভাগ, বর্ষ, প্রোফাইল ছবি (আপনি আপলোড করলে), পরীক্ষা/মডেল টেস্টের ফলাফল।</li>\n<li><b>ডিভাইসে থাকা তথ্য:</b> পড়ার অগ্রগতি ও ক্যাশ আপনার ফোনে থাকে; বিজ্ঞাপন দেখে আনলক করার অবস্থা ও পরীক্ষার ফলাফল আমাদের সার্ভারে সংরক্ষিত হয়।</li>\n<li><b>বিজ্ঞাপন তথ্য:</b> Google AdMob বিজ্ঞাপন দেখানোর জন্য Advertising ID, IP থেকে আনুমানিক অবস্থান, অ্যাপ ব্যবহারের তথ্য ও ডিভাইস/ডায়াগনস্টিক তথ্য সংগ্রহ করতে পারে।</li>\n<li><b>নোটিফিকেশন তথ্য:</b> push notification পাঠানোর জন্য আপনার ডিভাইসের Firebase (FCM) টোকেন এবং আপনার কোর্স/বিভাগ/বর্ষ সংরক্ষিত হয়, যাতে শুধু আপনার কোর্সের নোটিশই পাঠানো যায়। গেস্ট অবস্থায় সব নোটিশ পাঠানো হতে পারে। অ্যাপ থেকে নোটিফিকেশন বন্ধ করা যায়।</li>\n<li><b>ভুল রিপোর্ট:</b> কোনো প্রশ্নে ভুল জানালে সেই প্রশ্ন, আপনার লেখা বিবরণ এবং (লগইন থাকলে) আপনার অ্যাকাউন্টের পরিচয় সংরক্ষিত হয়, যাতে ভুলটি যাচাই করে ঠিক করা যায়।</li>\n<li><b>ডিভাইস/ব্রাউজারে থাকা তথ্য:</b> অ্যাপে SharedPreferences এবং ওয়েবে localStorage-এ লগইন অবস্থা, পড়ার অগ্রগতি, বুকমার্ক ও ক্যাশ থাকে।</li>\n<li><b>কারিগরি তথ্য:</b> সার্ভার লগে IP ঠিকানা ও অনুরোধের সময় থাকতে পারে (Cloudflare)।</li>\n</ul>\n<h2>তথ্য ব্যবহারের উদ্দেশ্য</h2>\n<p>অ্যাকাউন্ট চালানো, আপনার কোর্স অনুযায়ী কন্টেন্ট দেখানো, পরীক্ষার ফল সংরক্ষণ, পাসওয়ার্ড রিসেটের OTP পাঠানো, নোটিশ পাঠানো এবং বিজ্ঞাপনের মাধ্যমে ফ্রি সেবা চালিয়ে যাওয়া। আমরা আপনার ব্যক্তিগত তথ্য বিক্রি করি না।</p>\n<h2>তৃতীয় পক্ষের সেবা</h2>\n<ul>\n<li><b>Google AdMob:</b> বিজ্ঞাপন ও সম্মতি (consent) ব্যবস্থাপনা।</li>\n<li><b>Google Sign-In:</b> Google দিয়ে লগইনের জন্য।</li>\n<li><b>Brevo:</b> OTP/পাসওয়ার্ড রিসেট ইমেইল পাঠানোর জন্য (আপনার নাম ও ইমেইল ঠিকানা)।</li>\n<li><b>Firebase Cloud Messaging (Google):</b> অ্যাপ বন্ধ থাকলেও push notification পৌঁছে দেওয়ার জন্য ডিভাইস টোকেন ব্যবহৃত হয়।</li>\n<li><b>Cloudflare:</b> হোস্টিং, ডাটাবেস (D1) ও ফাইল সংরক্ষণ (R2)।</li>\n</ul>\n<h2>তথ্য সংরক্ষণ ও মুছে ফেলা</h2>\n<p>অ্যাকাউন্ট থাকা পর্যন্ত তথ্য রাখা হয়। আপনি যেকোনো সময় অ্যাপের প্রোফাইল থেকে অথবা <a href=\"/delete-account\">অ্যাকাউন্ট মোছার পেজ</a> থেকে অ্যাকাউন্ট ও সংশ্লিষ্ট তথ্য স্থায়ীভাবে মুছে ফেলতে পারেন।</p>\n<h2>শিশুদের গোপনীয়তা</h2>\n<p>এই অ্যাপ বিশ্ববিদ্যালয় পর্যায়ের শিক্ষার্থীদের জন্য; ১৩ বছরের কম বয়সীদের জন্য নয়।</p>\n<h2>যোগাযোগ</h2>\n<p>গোপনীয়তা সংক্রান্ত প্রশ্নে যোগাযোগ: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Privacy Policy</h1>\n<p class=\"muted\">Last updated: December 2026</p>\n<p>NU Study Hub is an independent app made to help students of the National University of Bangladesh with their studies. This policy explains what information we collect, why we collect it, and what your rights are.</p>\n<h2>Information we collect</h2>\n<ul>\n<li><b>Account information:</b> your name, email address, a secure hash of your password (we cannot see your actual password), and, if you log in with Google, your Google account ID.</li>\n<li><b>Study information:</b> your course, department, year, profile photo (if you upload one), and exam/model test results.</li>\n<li><b>Information kept on your device:</b> your reading progress and cache stay on your phone; your ad-unlock status and exam results are stored on our server.</li>\n<li><b>Advertising information:</b> Google AdMob may collect your Advertising ID, approximate location derived from your IP address, app-usage information, and device/diagnostic information in order to show ads.</li>\n<li><b>Notification information:</b> your device Firebase (FCM) token and your course/department/year are stored so push notifications can be sent only for your course. In guest mode all notices may be sent. Notifications can be turned off in the app.</li>\n<li><b>Error reports:</b> if you report a mistake in a question, that question, your description and (when logged in) your account identity are stored so the error can be checked and fixed.</li>\n<li><b>On-device/browser storage:</b> login state, reading progress, bookmarks and cache are kept in SharedPreferences in the app and localStorage on the web.</li>\n<li><b>Technical information:</b> server logs may contain your IP address and the time of requests (Cloudflare).</li>\n</ul>\n<h2>How we use information</h2>\n<p>To run your account, show content for your course, save your exam results, send password-reset OTPs, send notices, and keep the service free through advertising. We do not sell your personal information.</p>\n<h2>Third-party services</h2>\n<ul>\n<li><b>Google AdMob:</b> advertising and consent management.</li>\n<li><b>Google Sign-In:</b> for logging in with Google.</li>\n<li><b>Brevo:</b> for sending OTP/password-reset emails (your name and email address).</li>\n<li><b>Firebase Cloud Messaging (Google):</b> device tokens are used to deliver push notifications even when the app is closed.</li>\n<li><b>Cloudflare:</b> hosting, database (D1), and file storage (R2).</li>\n</ul>\n<h2>Data retention and deletion</h2>\n<p>Your information is kept for as long as your account exists. You can permanently delete your account and its associated information at any time from your profile in the app or from the <a href=\"/delete-account\">account deletion page</a>.</p>\n<h2>Children's privacy</h2>\n<p>This app is for university-level students; it is not intended for children under 13.</p>\n<h2>Contact</h2>\n<p>For privacy-related questions, contact: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
   "/terms": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>শর্তাবলি — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>শর্তাবলি (Terms of Service)</h1>\n<p class=\"muted\">সর্বশেষ হালনাগাদ: ডিসেম্বর ২০২৬ · Last updated: December 2026</p>\n<h2>সেবা সম্পর্কে</h2>\n<p>NU Study Hub বই, সাজেশন, প্রশ্নব্যাংক, মডেল টেস্ট ও নোটিশসহ পড়াশোনার উপকরণ দেয়। সব পাঠ্য উপকরণ টেক্সট আকারে দেওয়া হয়; কোনো ফাইল ডাউনলোডের সুবিধা নেই। এটি জাতীয় বিশ্ববিদ্যালয়ের অফিসিয়াল অ্যাপ নয়; অফিসিয়াল তথ্যের জন্য বিশ্ববিদ্যালয়ের ওয়েবসাইট দেখুন।</p>\n<h2>অ্যাকাউন্ট</h2>\n<p>সঠিক তথ্য দিয়ে অ্যাকাউন্ট খুলুন এবং পাসওয়ার্ড গোপন রাখুন। আপনার অ্যাকাউন্টের কার্যকলাপের দায় আপনার।</p>\n<h2>কন্টেন্ট ও কপিরাইট</h2>\n<p>অ্যাপের কন্টেন্ট শুধু ব্যক্তিগত পড়াশোনার জন্য। অনুমতি ছাড়া কন্টেন্ট কপি, বিক্রি বা পুনঃপ্রকাশ করা যাবে না। কোনো কন্টেন্টে কপিরাইট আপত্তি থাকলে আমাদের জানান, যাচাই করে সরিয়ে দেওয়া হবে।</p>\n<h2>বিজ্ঞাপন ও আনলক</h2>\n<p>কিছু কন্টেন্ট বিজ্ঞাপন দেখে নির্দিষ্ট সময়ের জন্য আনলক করা যায়। বিজ্ঞাপন Google AdMob-এর মাধ্যমে আসে।</p>\n<h2>দায় সীমাবদ্ধতা</h2>\n<p>সাজেশন/প্রশ্ন কমন পড়া বা পরীক্ষার ফলাফলের কোনো নিশ্চয়তা দেওয়া হয় না। তথ্যের নির্ভুলতার জন্য আমরা চেষ্টা করি, তবে ভুল থাকতে পারে; অফিসিয়াল সিলেবাস/নোটিশের সঙ্গে মিলিয়ে নিন।</p>\n<h2>নিষিদ্ধ আচরণ</h2>\n<p>সিস্টেমে অননুমোদিত প্রবেশের চেষ্টা, অন্যের অ্যাকাউন্ট ব্যবহার, স্প্যাম বা সেবা ব্যাহত করা নিষেধ। এসব ক্ষেত্রে অ্যাকাউন্ট বন্ধ করা হতে পারে।</p>\n<h2>পরিবর্তন</h2>\n<p>শর্তাবলি বদলালে এই পেজে হালনাগাদ করা হবে। যোগাযোগ: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Terms of Service</h1>\n<p class=\"muted\">Last updated: December 2026</p>\n<h2>About the service</h2>\n<p>NU Study Hub provides study materials including books, suggestions, question banks, model tests, and notices. All reading material is provided as text; there is no file-download facility. This is not an official app of the National University; for official information, please see the university's website.</p>\n<h2>Account</h2>\n<p>Create your account with correct information and keep your password secret. You are responsible for activity on your account.</p>\n<h2>Content and copyright</h2>\n<p>The app's content is for personal study only. Content may not be copied, sold, or republished without permission. If you have a copyright complaint about any content, let us know and it will be removed after verification.</p>\n<h2>Ads and unlocking</h2>\n<p>Some content can be unlocked for a limited time by watching an ad. Ads are served through Google AdMob.</p>\n<h2>Limitation of liability</h2>\n<p>No guarantee is given that suggested questions will appear in exams or about exam results. We try to keep information accurate, but errors may exist; please check against the official syllabus and notices.</p>\n<h2>Prohibited behaviour</h2>\n<p>Attempting unauthorised access to the system, using someone else's account, spamming, or disrupting the service is prohibited. Accounts may be closed in such cases.</p>\n<h2>Changes</h2>\n<p>If the terms change, this page will be updated. Contact: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
   "/delete-account": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>অ্যাকাউন্ট মুছুন — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>অ্যাকাউন্ট মুছে ফেলুন (Delete Account)</h1>\n<p>অ্যাকাউন্ট মুছলে আপনার প্রোফাইল, ইমেইল, প্রোফাইল ছবি ও পরীক্ষার ফলাফল সার্ভার থেকে <b>স্থায়ীভাবে</b> মুছে যাবে। এটি ফেরত আনা যাবে না।</p>\n<h2>কীভাবে মুছবেন</h2>\n<ol>\n<li><b>অ্যাপ থেকে:</b> প্রোফাইল ট্যাব → নিচে \"অ্যাকাউন্ট মুছে ফেলুন\"।</li>\n<li><b>ওয়েব থেকে:</b> আগে <a href=\"/\">মূল সাইটে</a> লগইন করুন, তারপর এই পেজে ফিরে এসে নিচের বোতাম চাপুন।</li>\n<li>লগইন করতে না পারলে সাপোর্ট ইমেইলে অনুরোধ পাঠান: <b>nustudyhub360@gmail.com</b></li>\n</ol>\n<div class=\"notice\" id=\"deleteBox\">\n<p id=\"deleteStatus\">লগইন অবস্থা যাচাই হচ্ছে…</p>\n<label><input type=\"checkbox\" id=\"deleteConfirm\" /> আমি বুঝেছি, আমার অ্যাকাউন্ট ও সব তথ্য স্থায়ীভাবে মুছে যাবে।</label>\n<button id=\"deleteBtn\" disabled>আমার অ্যাকাউন্ট স্থায়ীভাবে মুছুন</button>\n</div>\n<script>\n(function () {\n  var statusEl = document.getElementById(\"deleteStatus\");\n  var btn = document.getElementById(\"deleteBtn\");\n  var confirmBox = document.getElementById(\"deleteConfirm\");\n  var session = null;\n  try { session = JSON.parse(localStorage.getItem(\"nu_web_session\") || \"null\"); } catch (e) { session = null; }\n  if (!session || session.isGuest || !session.token) {\n    statusEl.textContent = \"আপনি এই ব্রাউজারে লগইন করা নেই। আগে মূল সাইটে লগইন করে এই পেজে ফিরে আসুন।\";\n    confirmBox.disabled = true;\n    return;\n  }\n  statusEl.textContent = \"লগইন করা অ্যাকাউন্ট: \" + (session.email || session.fullName || \"\");\n  confirmBox.addEventListener(\"change\", function () { btn.disabled = !confirmBox.checked; });\n  btn.addEventListener(\"click\", function () {\n    btn.disabled = true;\n    statusEl.textContent = \"মুছে ফেলা হচ্ছে…\";\n    fetch(\"/api/auth/account\", {\n      method: \"DELETE\",\n      headers: { \"Content-Type\": \"application/json\", \"Authorization\": \"Bearer \" + session.token },\n      body: JSON.stringify({ confirm: \"DELETE\" })\n    }).then(function (res) {\n      if (!res.ok) { throw new Error(\"delete failed\"); }\n      localStorage.removeItem(\"nu_web_session\");\n      statusEl.textContent = \"আপনার অ্যাকাউন্ট ও তথ্য মুছে ফেলা হয়েছে। ধন্যবাদ।\";\n      confirmBox.disabled = true;\n    }).catch(function () {\n      statusEl.textContent = \"মুছতে সমস্যা হয়েছে। আবার লগইন করে চেষ্টা করুন অথবা সাপোর্টে যোগাযোগ করুন।\";\n      btn.disabled = !confirmBox.checked;\n    });\n  });\n})();\n</script>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Delete your account</h1>\n<p>Deleting your account permanently removes your profile, email, profile photo, and exam results from our server. This cannot be undone.</p>\n<h2>How to delete</h2>\n<ol>\n<li><b>From the app:</b> Profile tab → \"Delete account\" at the bottom.</li>\n<li><b>From the web:</b> first log in on the <a href=\"/\">main site</a>, then return to this page and use the form in the Bengali section above: tick the confirmation checkbox and press the red delete button.</li>\n<li>If you cannot log in, send a deletion request to our support email: <b>nustudyhub360@gmail.com</b></li>\n</ol>\n<p>Once deletion is complete you will be logged out on this browser, and your account and its associated information cannot be recovered.</p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
 };
@@ -4546,7 +4811,7 @@ function seoCourseCards(courses) {
 <div class="muted">${seoEsc(n.en)} Suggestion, Books &amp; Past Year Questions${Number(c.material_count) > 0 ? " · " + seoEsc(c.material_count) + "টি উপকরণ" : ""}</div></div>`;
   }).join("\n");
 }
-async function handleSeoPages(request, env, url) {
+async function handleSeoPages(request, env, url, ctx) {
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const db = env.DB;
   const yearNow = new Date().getFullYear();
@@ -4579,9 +4844,14 @@ async function handleSeoPages(request, env, url) {
 
   if (path === "/notice" || path === "/routine" || path === "/result") {
     await ensureV3Schema(env).catch(() => {});
+    // Web visits also keep NU notice collection regular.
+    await maybeFetchNuNoticesOpportunistic(env, ctx).catch(() => {});
+    const catFilter = path === "/routine"
+      ? " AND category IN ('routine','general')"
+      : path === "/result" ? " AND category IN ('result','general')" : "";
     const notices = await db.prepare(
       `SELECT id, title, body, source_url, category, course_id, department_id, year_number, published_at, created_at
-       FROM nu_notices WHERE status = 'published'
+       FROM nu_notices WHERE status = 'published'${catFilter}
        ORDER BY COALESCE(published_at, created_at) DESC LIMIT 50`
     ).all().catch(() => ({ results: [] }));
     const events = await db.prepare(
@@ -4681,8 +4951,9 @@ ${j.apply_url ? `<p><a href="${seoEsc(j.apply_url)}" rel="noopener">আবেদ
     const course = seoCourseName(courseId, courseRow.name);
     let dept = null, deptRow = null;
     if (deptId) {
-      deptRow = await db.prepare("SELECT id, name_bn, name_en FROM departments WHERE id = ?")
+      deptRow = await db.prepare("SELECT id, name_bn, name_en FROM departments WHERE id = ? AND is_active = 1")
         .bind(deptId).first().catch(() => null);
+      if (!deptRow) return null;
       dept = seoDeptName(deptId, deptRow);
     }
     const subjects = await db.prepare(
@@ -4754,7 +5025,7 @@ ${seoMaterialCards(materials)}`;
               s.title_bn AS subject_bn, s.title_en AS subject_en, s.code AS subject_code,
               s.course_id, s.department_id, s.year_number
        FROM materials m JOIN subjects s ON s.id = m.subject_id
-       WHERE m.id = ? AND m.is_published = 1
+       WHERE m.id = ? AND m.is_published = 1 AND s.is_active = 1
          AND COALESCE(NULLIF(TRIM(m.status), ''), 'published') = 'published'`
     ).bind(decodeURIComponent(materialMatch[1])).first().catch(() => null);
     if (!m) return null;
@@ -4851,9 +5122,10 @@ async function renderSitemapXml(env) {
            AND COALESCE(NULLIF(TRIM(m.status), ''), 'published') = 'published'
          WHERE s.is_active = 1`).all(),
       db.prepare(
-        `SELECT id, created_at FROM materials
-         WHERE is_published = 1 AND COALESCE(NULLIF(TRIM(status), ''), 'published') = 'published'
-         ORDER BY created_at DESC LIMIT 5000`).all(),
+        `SELECT m.id, COALESCE(m.updated_at, m.created_at) AS created_at
+         FROM materials m JOIN subjects s ON s.id = m.subject_id AND s.is_active = 1
+         WHERE m.is_published = 1 AND COALESCE(NULLIF(TRIM(m.status), ''), 'published') = 'published'
+         ORDER BY m.created_at DESC LIMIT 5000`).all(),
       db.prepare(
         `SELECT id, COALESCE(published_at, created_at) AS d FROM nu_notices
          WHERE status = 'published' ORDER BY d DESC LIMIT 1000`).all().catch(() => ({ results: [] })),
@@ -4899,12 +5171,35 @@ export default {
         headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
       });
     }
-    const seoResponse = await handleSeoPages(request, env, url).catch(() => null);
+    const seoResponse = await handleSeoPages(request, env, url, ctx).catch(() => null);
     if (seoResponse) return seoResponse;
     if (url.pathname === '/admin' || url.pathname === '/admin/' || url.pathname === '/admin/index.html') {
-      return new Response(renderAdminHtml(), { status: 200, headers: HTML_HEADERS });
+      return new Response(renderAdminHtml(), {
+        status: 200,
+        headers: { ...HTML_HEADERS, 'X-Robots-Tag': 'noindex, nofollow' },
+      });
     }
-    return new Response(renderStudentHtml(), { status: 200, headers: HTML_HEADERS });
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      // Home visit also triggers the hourly NU notice check.
+      await maybeFetchNuNoticesOpportunistic(env, ctx).catch(() => {});
+      return new Response(renderStudentHtml(), { status: 200, headers: HTML_HEADERS });
+    }
+    // Real 404 (no soft-404): unknown paths are not the home page.
+    return new Response(
+      '<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+      '<meta name="robots" content="noindex, nofollow">' +
+      '<title>পেজটি পাওয়া যায়নি — NU Study Hub</title></head>' +
+      '<body style="font-family:sans-serif;padding:32px 18px;line-height:1.7">' +
+      '<h1>পেজটি পাওয়া যায়নি</h1>' +
+      '<p>আপনি যে পেজটি খুঁজছেন সেটি নেই বা সরিয়ে ফেলা হয়েছে।</p>' +
+      '<p><a href="/">NU Study Hub হোমে যান</a> · <a href="/suggestion">সাজেশন</a> · ' +
+      '<a href="/notice">নোটিশ</a></p></body></html>',
+      {
+        status: 404,
+        headers: { ...HTML_HEADERS, 'X-Robots-Tag': 'noindex, nofollow' },
+      }
+    );
   },
   // Cloudflare Pages has no cron triggers today; this handler is ready for a
   // Workers deployment, and POST /api/cron/run covers external cron meanwhile.
