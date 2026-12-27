@@ -811,7 +811,7 @@ async function initAndSeedDatabase(db) {
       id TEXT PRIMARY KEY, full_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
       course_id TEXT, department_id TEXT, year_number INTEGER NOT NULL DEFAULT 1, avatar_r2_key TEXT,
       auth_provider TEXT NOT NULL DEFAULT 'email', profile_completed INTEGER NOT NULL DEFAULT 1,
-      role TEXT NOT NULL DEFAULT 'student', google_sub TEXT, token_version INTEGER NOT NULL DEFAULT 0,
+      role TEXT NOT NULL DEFAULT 'student', google_sub TEXT, token_version INTEGER NOT NULL DEFAULT 0, rating_clicked_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`,
     `CREATE TABLE IF NOT EXISTS password_resets (
@@ -857,6 +857,7 @@ async function initAndSeedDatabase(db) {
     "ALTER TABLE users ADD COLUMN google_sub TEXT",
     "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE password_resets ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN rating_clicked_at TEXT",
   ];
   for (const sql of safeAlters) {
     try { await db.prepare(sql).run(); } catch { /* column already exists */ }
@@ -899,9 +900,1788 @@ async function initAndSeedDatabase(db) {
   await db.batch(seedStatements.map((s) => db.prepare(s)));
   phase2Ensured = false;
   await ensurePhase2Schema(db);
+  v3SchemaEnsured = false;
+  await ensureV3Schema({ DB: db });
 }
 
-async function handleApi(request, env) {
+// ---------- VERSION 3: settings, NU notices, jobs, events, error reports ----------
+// Everything in this section is additive: new tables only, plus one nullable
+// column on users (rating_clicked_at). Existing tables/flows are untouched
+// except (a) push-feed now always hides audience_type='admin' rows so admin
+// alerts can never leak to students/guests, and (b) material detail may add
+// examYears to QA items for book/suggestion categories (see attachExamYears).
+// List endpoints are capped and bodies truncated so payloads stay light.
+
+const V3_SETTING_DEFAULTS = {
+  notice_review_required: "1",
+  unlock_hours: "4",
+  error_report_enabled: "1",
+  year_badge_book: "1",
+  year_badge_suggestion: "1",
+  latest_version_code: "10",
+  latest_version_name: "1.0.9",
+  update_message: "",
+  admin_alert_email: "nustudyhub360@gmail.com",
+  nu_notice_source_url: "https://www.nu.ac.bd/",
+  // Internal bookkeeping (not exposed in admin settings UI):
+  nu_notice_last_fetch_at: "",
+};
+
+let v3SchemaEnsured = false;
+async function ensureV3Schema(env) {
+  if (v3SchemaEnsured) return;
+  const db = env.DB;
+  const statements = [
+    `CREATE TABLE IF NOT EXISTS app_settings (
+       key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT ''
+     )`,
+    `CREATE TABLE IF NOT EXISTS nu_notices (
+       id TEXT PRIMARY KEY, source_url TEXT, title TEXT NOT NULL,
+       body TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'general',
+       course_id TEXT, department_id TEXT, year_number INTEGER,
+       status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published','rejected')),
+       source TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','manual')),
+       dedupe_key TEXT UNIQUE, published_at TEXT,
+       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     )`,
+    "CREATE INDEX IF NOT EXISTS idx_nu_notices_status_pub ON nu_notices(status, published_at)",
+    `CREATE TABLE IF NOT EXISTS job_circulars (
+       id TEXT PRIMARY KEY, title TEXT NOT NULL, organization TEXT NOT NULL DEFAULT '',
+       deadline TEXT, apply_url TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     )`,
+    `CREATE TABLE IF NOT EXISTS error_reports (
+       id TEXT PRIMARY KEY, material_id TEXT, chapter_id TEXT,
+       question TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+       details TEXT NOT NULL DEFAULT '', user_id TEXT,
+       status TEXT NOT NULL DEFAULT 'open',
+       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     )`,
+    "CREATE INDEX IF NOT EXISTS idx_error_reports_status ON error_reports(status, created_at)",
+    `CREATE TABLE IF NOT EXISTS exam_events (
+       id TEXT PRIMARY KEY, type TEXT NOT NULL DEFAULT 'exam' CHECK (type IN ('exam','form')),
+       title TEXT NOT NULL, course_id TEXT, department_id TEXT, year_number INTEGER,
+       event_date TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+       reminded_7 INTEGER NOT NULL DEFAULT 0,
+       reminded_3 INTEGER NOT NULL DEFAULT 0,
+       reminded_1 INTEGER NOT NULL DEFAULT 0
+     )`,
+    "CREATE INDEX IF NOT EXISTS idx_exam_events_date ON exam_events(event_date)",
+  ];
+  for (const sql of statements) {
+    try { await db.prepare(sql).run(); } catch { /* table/index already exists */ }
+  }
+  // rating_clicked_at on users (only when the users table exists yet).
+  let usersReady = false;
+  try {
+    const t = await db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+    ).first();
+    usersReady = !!t;
+    if (usersReady) {
+      try { await db.prepare("ALTER TABLE users ADD COLUMN rating_clicked_at TEXT").run(); }
+      catch { /* column already exists */ }
+    }
+  } catch { /* retry on a later request */ }
+  // Seed defaults without overwriting admin choices.
+  try {
+    for (const [key, value] of Object.entries(V3_SETTING_DEFAULTS)) {
+      await db.prepare("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)")
+        .bind(key, value).run();
+    }
+  } catch { /* settings table race; getSettings falls back to defaults */ }
+  if (usersReady) v3SchemaEnsured = true;
+}
+
+async function getSettings(env) {
+  await ensureV3Schema(env);
+  const out = { ...V3_SETTING_DEFAULTS };
+  try {
+    const rows = await env.DB.prepare("SELECT key, value FROM app_settings").all();
+    for (const r of rows.results || []) {
+      if (Object.prototype.hasOwnProperty.call(out, r.key)) out[r.key] = String(r.value ?? "");
+    }
+  } catch { /* defaults */ }
+  return out;
+}
+
+async function setSettings(env, values) {
+  await ensureV3Schema(env);
+  for (const [key, value] of Object.entries(values || {})) {
+    if (!Object.prototype.hasOwnProperty.call(V3_SETTING_DEFAULTS, key)) continue;
+    await env.DB.prepare(
+      `INSERT INTO app_settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    ).bind(key, String(value ?? "")).run();
+  }
+}
+
+function settingBool(settings, key) {
+  return String(settings?.[key] ?? V3_SETTING_DEFAULTS[key]) !== "0";
+}
+
+// Public app config. Unlock duration: ad_settings.unlock_duration_minutes is
+// the long-standing source of truth and wins when set; the unlock_hours
+// setting is kept in sync with it from both admin screens.
+async function publicAppConfig(env) {
+  const settings = await getSettings(env);
+  let unlockHours = Number(settings.unlock_hours) > 0 ? Number(settings.unlock_hours) : 4;
+  try {
+    const ad = await env.DB.prepare(
+      "SELECT unlock_duration_minutes FROM ad_settings WHERE id = 1"
+    ).first();
+    if (ad && Number(ad.unlock_duration_minutes) > 0) {
+      unlockHours = Math.round((Number(ad.unlock_duration_minutes) / 60) * 100) / 100;
+    }
+  } catch { /* ad_settings may not exist before init-db */ }
+  return {
+    unlockHours,
+    errorReportEnabled: settingBool(settings, "error_report_enabled"),
+    yearBadgeBook: settingBool(settings, "year_badge_book"),
+    yearBadgeSuggestion: settingBool(settings, "year_badge_suggestion"),
+    latestVersionCode: Number(settings.latest_version_code) || 0,
+    latestVersionName: String(settings.latest_version_name || ""),
+    updateMessage: String(settings.update_message || ""),
+  };
+}
+
+function adminSettingsView(settings) {
+  return {
+    noticeReviewRequired: settingBool(settings, "notice_review_required"),
+    unlockHours: Number(settings.unlock_hours) > 0 ? Number(settings.unlock_hours) : 4,
+    errorReportEnabled: settingBool(settings, "error_report_enabled"),
+    yearBadgeBook: settingBool(settings, "year_badge_book"),
+    yearBadgeSuggestion: settingBool(settings, "year_badge_suggestion"),
+    latestVersionCode: Number(settings.latest_version_code) || 0,
+    latestVersionName: String(settings.latest_version_name || ""),
+    updateMessage: String(settings.update_message || ""),
+    adminAlertEmail: String(settings.admin_alert_email || ""),
+    nuNoticeSourceUrl: String(settings.nu_notice_source_url || ""),
+  };
+}
+
+function escapeHtmlText(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function truncateText(value, max) {
+  const s = String(value ?? "");
+  return s.length > max ? s.slice(0, max) + "…" : s;
+}
+
+// Brevo email, same sender pattern as the OTP flow. Best-effort: never throws.
+async function sendBrevoEmail(env, toEmail, subject, htmlContent) {
+  try {
+    if (!env.BREVO_API_KEY || !env.BREVO_SENDER_EMAIL || !toEmail) {
+      return { sent: false, reason: "brevo_not_configured" };
+    }
+    const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "api-key": env.BREVO_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sender: { name: env.BREVO_SENDER_NAME || "NU Study Hub", email: env.BREVO_SENDER_EMAIL },
+        to: [{ email: toEmail, name: "NU Study Hub Admin" }],
+        subject,
+        htmlContent,
+      }),
+    });
+    return { sent: res.ok, status: res.status };
+  } catch (err) {
+    return { sent: false, reason: String(err?.message || err) };
+  }
+}
+
+// Admin-only alert: stored in push_events with audience_type='admin'.
+// push-feed always excludes 'admin' rows and FCM is never called for them,
+// so a draft notice can never reach students. Email is the primary channel.
+async function recordAdminAlert(env, titleBn, bodyBn, targetId) {
+  try {
+    await ensurePushTable(env.DB);
+    await env.DB.prepare(
+      `INSERT INTO push_events (id, title_bn, body_bn, event_type, target_type, target_id,
+         audience_type, audience_course_id, audience_department_id, audience_year_number)
+       VALUES (?, ?, ?, 'admin_alert', 'nu_notice', ?, 'admin', NULL, NULL, NULL)`
+    ).bind(crypto.randomUUID(), titleBn, bodyBn, targetId || null).run();
+  } catch { /* alert row is best-effort; email already sent */ }
+}
+
+const NOTICE_CATEGORY_PUSH_TITLES = {
+  result: "🎉 রেজাল্ট প্রকাশিত হয়েছে!",
+  routine: "🗓️ পরীক্ষার রুটিন প্রকাশিত হয়েছে",
+  form: "📝 ফরম পূরণের নোটিশ",
+  admission: "🎓 ভর্তি সংক্রান্ত নোটিশ",
+  general: "🔔 নতুন NU নোটিশ",
+};
+
+// Audience for a notice/event row: null fields mean "for everyone".
+function audienceFromRow(row) {
+  const courseId = row?.course_id || null;
+  const departmentId = row?.department_id || null;
+  const yearNumber = Number(row?.year_number) > 0 ? Number(row.year_number) : null;
+  if (courseId && departmentId) {
+    return { audienceType: "course_department", audienceCourseId: courseId, audienceDepartmentId: departmentId, audienceYearNumber: yearNumber };
+  }
+  if (courseId) return { audienceType: "course", audienceCourseId: courseId, audienceDepartmentId: null, audienceYearNumber: null };
+  if (departmentId) return { audienceType: "department", audienceCourseId: null, audienceDepartmentId: departmentId, audienceYearNumber: null };
+  if (yearNumber) {
+    return { audienceType: "course_department", audienceCourseId: null, audienceDepartmentId: null, audienceYearNumber: yearNumber };
+  }
+  return { audienceType: "all", audienceCourseId: null, audienceDepartmentId: null, audienceYearNumber: null };
+}
+
+async function pushForNotice(env, notice) {
+  const title = NOTICE_CATEGORY_PUSH_TITLES[notice.category] || NOTICE_CATEGORY_PUSH_TITLES.general;
+  await emitPushNotification(env.DB, {
+    titleBn: title,
+    bodyBn: truncateText(notice.title, 180),
+    eventType: "nu_notice",
+    targetType: "nu_notice",
+    targetId: notice.id,
+    ...audienceFromRow(notice),
+    env,
+    throttleSeconds: 0,
+  });
+}
+
+// ---------- NU notice classification ----------
+const BN_DIGITS = "০১২৩৪৫৬৭৮৯";
+function bnToEnDigits(value) {
+  return String(value ?? "").replace(/[০-৯]/g, (d) => String(BN_DIGITS.indexOf(d)));
+}
+
+const DEPARTMENT_NAME_PATTERNS = [
+  ["political_science", /রাষ্ট্রবিজ্ঞান|political\s*science/i],
+  ["economics", /অর্থনীতি|economics/i],
+  ["sociology", /সমাজবিজ্ঞান|sociology/i],
+  ["accounting", /হিসাব\s*বিজ্ঞান|accounting/i],
+  ["management", /ব্যবস্থাপনা|management/i],
+  ["marketing", /মার্কেটিং|marketing/i],
+  ["physics", /পদার্থ\s*বিজ্ঞান|physics/i],
+  ["chemistry", /রসায়ন|chemistry/i],
+  ["cse", /কম্পিউটার\s*সায়েন্স|computer\s*science|\bcse\b/i],
+  ["bangla", /বাংলা\s*বিভাগ|\bbangla\b/i],
+  ["english", /ইংরেজি\s*বিভাগ|\benglish\b/i],
+  ["math", /গণিত\s*বিভাগ|mathematics|\bmath\b/i],
+];
+
+// Best-effort machine classification of a notice title. Anything unsure stays
+// null (= for everyone) and the admin can fix it during review.
+function classifyNotice(rawTitle) {
+  const title = bnToEnDigits(String(rawTitle || ""));
+  const lower = title.toLowerCase();
+  let courseId = null;
+  if (/প্রিলিমিনারি|preliminary/.test(lower)) courseId = "prelim_masters";
+  else if (/মাস্টার্স|master'?s|\bmasters\b/.test(lower)) courseId = "masters";
+  else if (/অনার্স|honours|honors/.test(lower)) courseId = "honours";
+  else if (/বিবিএস|\bbbs\b/.test(lower)) courseId = "bbs";
+  else if (/বিএসসি|\bbsc\b/.test(lower)) courseId = "bsc";
+  else if (/বিএসএস|\bbss\b/.test(lower)) courseId = "bss";
+  else if (/বি\.?\s*এড|b\.?\s*ed\b/.test(lower)) courseId = "bed";
+  else if (/এলএলবি|\bllb\b/.test(lower)) courseId = "llb";
+  else if (/ডিগ্রি|degree|পাস\s*কোর্স|pass\s*course/.test(lower)) courseId = "degree";
+  else if (/বিএ(?![\u0980-\u09FF])|\bba\b/.test(lower)) courseId = "ba";
+
+  let yearNumber = null;
+  // Note: JS \b is ASCII-only, so Bengali suffixes (১ম/২য়/৩য়/৪র্থ) are
+  // matched literally after bnToEnDigits turned them into 1ম/2য়/3য়/4র্থ.
+  if (/1ম|প্রথম\s*বর্ষ|\b1st\b|first\s*year/.test(lower)) yearNumber = 1;
+  else if (/2য়|দ্বিতীয়\s*বর্ষ|\b2nd\b|second\s*year/.test(lower)) yearNumber = 2;
+  else if (/3য়|তৃতীয়\s*বর্ষ|\b3rd\b|third\s*year/.test(lower)) yearNumber = 3;
+  else if (/4র্থ|চতুর্থ\s*বর্ষ|\b4th\b|fourth\s*year/.test(lower)) yearNumber = 4;
+  else if (/শেষপর্ব|শেষ\s*বর্ষ|final\s*year/.test(lower)) {
+    if (courseId === "masters" || courseId === "prelim_masters") yearNumber = 1;
+    else if (courseId === "honours" || courseId === "honours_pro") yearNumber = 4;
+  }
+
+  let category = "general";
+  if (/ফলাফল|রেজাল্ট|\bresult\b/.test(lower)) category = "result";
+  else if (/রুটিন|\broutine\b/.test(lower)) category = "routine";
+  else if (/ফরম|ফর্ম|form\s*fill|ফরম\s*পূরণ/.test(lower)) category = "form";
+  else if (/ভর্তি|\badmission\b/.test(lower)) category = "admission";
+
+  let departmentId = null;
+  for (const [id, pattern] of DEPARTMENT_NAME_PATTERNS) {
+    if (pattern.test(title)) { departmentId = id; break; }
+  }
+  return { courseId, departmentId, yearNumber, category };
+}
+
+const NOTICE_KEYWORDS = [
+  "নোটিশ", "বিজ্ঞপ্তি", "রুটিন", "ফলাফল", "রেজাল্ট", "ফরম", "ফর্ম", "পরীক্ষা",
+  "ভর্তি", "notice", "routine", "result", "form", "exam", "admission",
+];
+
+function decodeHtmlEntities(text) {
+  return String(text || "")
+    .replace(/&#(\d+);/g, (_, n) => {
+      const code = Number(n);
+      return code > 0 && code < 0x110000 ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => {
+      const code = parseInt(h, 16);
+      return code > 0 && code < 0x110000 ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function cleanNoticeTitle(raw) {
+  return decodeHtmlEntities(String(raw || "").replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[-–—•·|:]+\s*/, "")
+    .trim();
+}
+
+// Extract notice-like anchors from an HTML page. Pure function (testable).
+function parseNoticeAnchors(html, baseUrl) {
+  const out = [];
+  const seen = new Set();
+  const anchorRe = /<a\s[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = anchorRe.exec(String(html || ""))) !== null && out.length < 80) {
+    const href = decodeHtmlEntities(m[1] || m[2] || "").trim();
+    const title = cleanNoticeTitle(m[3]);
+    if (!href || /^(javascript:|mailto:|tel:|#)/i.test(href)) continue;
+    if (title.length < 10) continue;
+    let absolute;
+    try { absolute = new URL(href, baseUrl).toString(); } catch { continue; }
+    if (!/^https?:\/\//i.test(absolute)) continue;
+    const haystack = (title + " " + absolute).toLowerCase();
+    if (!NOTICE_KEYWORDS.some((k) => haystack.includes(k))) continue;
+    const key = absolute + "\n" + title;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ title: truncateText(title, 300), url: absolute });
+  }
+  return out;
+}
+
+let nuFetchInFlight = null;
+
+// Collect notices from the configured NU source page. New notices become
+// drafts when review is required, otherwise they publish immediately with a
+// targeted push (capped per run so a first big import cannot flood students).
+// The admin always gets one summary email + an admin-only alert row.
+async function fetchNuNotices(env) {
+  if (nuFetchInFlight) return nuFetchInFlight;
+  nuFetchInFlight = (async () => {
+    const settings = await getSettings(env);
+    const sourceUrl = String(settings.nu_notice_source_url || V3_SETTING_DEFAULTS.nu_notice_source_url);
+    const reviewRequired = settingBool(settings, "notice_review_required");
+    const summary = {
+      ok: true, sourceUrl, candidates: 0, inserted: 0,
+      drafts: 0, published: 0, pushesSent: 0, emailSent: false,
+    };
+    // Stamp the attempt first so opportunistic checks do not stampede.
+    await setSettings(env, { nu_notice_last_fetch_at: new Date().toISOString() });
+    let html = "";
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch(sourceUrl, {
+          headers: {
+            "User-Agent": "NU Study Hub notice checker (+https://nustudyhub.pages.dev)",
+            Accept: "text/html,application/xhtml+xml",
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error("source HTTP " + res.status);
+        html = await res.text();
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      // Retry sooner than the normal hourly cadence after a failure.
+      await setSettings(env, {
+        nu_notice_last_fetch_at: new Date(Date.now() - 50 * 60_000).toISOString(),
+      }).catch(() => {});
+      return { ...summary, ok: false, error: String(err?.message || err) };
+    }
+
+    const candidates = parseNoticeAnchors(html, sourceUrl);
+    summary.candidates = candidates.length;
+    const newNotices = [];
+    for (const candidate of candidates) {
+      const cls = classifyNotice(candidate.title);
+      const dedupeKey = await sha256Hex(candidate.url + "\n" + candidate.title);
+      const id = crypto.randomUUID();
+      const status = reviewRequired ? "draft" : "published";
+      const res = await env.DB.prepare(
+        `INSERT OR IGNORE INTO nu_notices
+           (id, source_url, title, body, category, course_id, department_id, year_number,
+            status, source, dedupe_key, published_at)
+         VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, 'auto', ?, ?)`
+      ).bind(
+        id, candidate.url, candidate.title, cls.category, cls.courseId,
+        cls.departmentId, cls.yearNumber, status, dedupeKey,
+        status === "published" ? new Date().toISOString() : null
+      ).run();
+      if (res.meta?.changes) {
+        summary.inserted++;
+        if (status === "draft") summary.drafts++; else summary.published++;
+        newNotices.push({
+          id, title: candidate.title, source_url: candidate.url,
+          category: cls.category, course_id: cls.courseId,
+          department_id: cls.departmentId, year_number: cls.yearNumber, status,
+        });
+      }
+    }
+
+    if (newNotices.length) {
+      // Targeted push for auto-published notices, capped per run.
+      for (const notice of newNotices) {
+        if (notice.status !== "published") continue;
+        if (summary.pushesSent >= 5) break;
+        await pushForNotice(env, notice);
+        summary.pushesSent++;
+      }
+      const listHtml = newNotices.slice(0, 20).map((n) =>
+        `<li>[${n.status === "draft" ? "খসড়া — অনুমোদন দরকার" : "প্রকাশিত"}] ` +
+        `<a href="${escapeHtmlText(n.source_url)}">${escapeHtmlText(n.title)}</a></li>`
+      ).join("");
+      const email = await sendBrevoEmail(
+        env,
+        String(settings.admin_alert_email || ""),
+        `NU Study Hub — ${newNotices.length}টি নতুন NU নোটিশ পাওয়া গেছে`,
+        `<div style="font-family:sans-serif;padding:16px">` +
+        `<h2>নতুন NU নোটিশ (${newNotices.length}টি)</h2><ul>${listHtml}</ul>` +
+        `<p>অ্যাডমিন প্যানেলের “NU নোটিশ” অংশ থেকে যাচাই করে অনুমোদন করুন: ` +
+        `<a href="https://nustudyhub.pages.dev/admin">nustudyhub.pages.dev/admin</a></p></div>`
+      );
+      summary.emailSent = email.sent;
+      await recordAdminAlert(
+        env,
+        `🛎️ ${newNotices.length}টি নতুন NU নোটিশ`,
+        newNotices[0].title,
+        newNotices[0].id
+      );
+    }
+    return summary;
+  })();
+  try {
+    return await nuFetchInFlight;
+  } finally {
+    nuFetchInFlight = null;
+  }
+}
+
+// Opportunistic hourly check from the public notices endpoint (Pages has no
+// cron). Uses waitUntil when available so the response is never blocked.
+async function maybeFetchNuNoticesOpportunistic(env, ctx) {
+  try {
+    const settings = await getSettings(env);
+    const last = Date.parse(String(settings.nu_notice_last_fetch_at || ""));
+    if (Number.isFinite(last) && Date.now() - last < 60 * 60_000) return false;
+    const job = fetchNuNotices(env).catch(() => null);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
+    // Without waitUntil the promise still runs best-effort; it is not awaited
+    // so the student response stays fast.
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Form-fill reminders 7/3/1 days before the event date (with catch-up if an
+// event was created inside a window), each threshold sent only once.
+async function runFormReminders(env) {
+  await ensureV3Schema(env);
+  const rows = await env.DB.prepare(
+    `SELECT * FROM exam_events
+     WHERE type = 'form' AND date(event_date) >= date('now')
+       AND date(event_date) <= date('now', '+7 days')
+     ORDER BY event_date ASC LIMIT 100`
+  ).all();
+  let sent = 0;
+  const todayUtc = Date.parse(new Date().toISOString().slice(0, 10) + "T00:00:00Z");
+  for (const ev of rows.results || []) {
+    const eventDay = Date.parse(String(ev.event_date).slice(0, 10) + "T00:00:00Z");
+    if (!Number.isFinite(eventDay)) continue;
+    const diffDays = Math.round((eventDay - todayUtc) / 86_400_000);
+    let threshold = 0;
+    if (diffDays <= 1 && !Number(ev.reminded_1)) threshold = 1;
+    else if (diffDays <= 3 && !Number(ev.reminded_3)) threshold = 3;
+    else if (diffDays <= 7 && !Number(ev.reminded_7)) threshold = 7;
+    if (!threshold) continue;
+    const whenText = diffDays <= 0 ? "আজই" : diffDays === 1 ? "আগামীকাল" : `আর ${diffDays} দিন পর`;
+    await emitPushNotification(env.DB, {
+      titleBn: `📝 ফরম পূরণের সময় মনে করিয়ে দিচ্ছি — ${whenText}`,
+      bodyBn: truncateText(ev.title, 180),
+      eventType: "form_reminder",
+      targetType: "exam_event",
+      targetId: ev.id,
+      ...audienceFromRow(ev),
+      env,
+      throttleSeconds: 0,
+    });
+    const flags = threshold === 1
+      ? "reminded_7 = 1, reminded_3 = 1, reminded_1 = 1"
+      : threshold === 3
+        ? "reminded_7 = 1, reminded_3 = 1"
+        : "reminded_7 = 1";
+    await env.DB.prepare(`UPDATE exam_events SET ${flags} WHERE id = ?`).bind(ev.id).run();
+    sent++;
+  }
+  return { remindersSent: sent };
+}
+
+async function runScheduledJobs(env) {
+  const notices = await fetchNuNotices(env).catch((err) => ({
+    ok: false, error: String(err?.message || err),
+  }));
+  const reminders = await runFormReminders(env).catch((err) => ({
+    remindersSent: 0, error: String(err?.message || err),
+  }));
+  return { ok: true, notices, ...reminders };
+}
+
+
+// ---------- Exam-year badge (সাল badge) ----------
+// For book/suggestion/super_suggestion materials, each QA item gains
+// examYears when the same question appears in a past_question material of the
+// same subject. Year sources, most specific first: the past-question chapter
+// number (admin stores the exam year there, e.g. 2023), chapter title/intro,
+// material title/description/body, and a year written inside the question.
+// Never applied to past_question/model_test/incourse. Subject-scoped + capped.
+function extractExamYears(text) {
+  const years = new Set();
+  const normalized = bnToEnDigits(String(text || ""));
+  const re = /\b(20[1-3]\d)\b/g;
+  let m;
+  while ((m = re.exec(normalized)) !== null) {
+    const year = Number(m[1]);
+    if (year >= 2010 && year <= 2035) years.add(year);
+  }
+  return years;
+}
+
+function normalizeQuestionForMatch(text) {
+  return normalizeTitle(bnToEnDigits(String(text || "")))
+    .replace(/\b20[1-3]\d\b/g, " ")
+    .replace(/^\d+\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function attachExamYears(env, material, qaPages) {
+  try {
+    const category = String(material?.category || "");
+    const isBook = category === "book";
+    const isSuggestion = category === "suggestion" || category === "super_suggestion";
+    if (!isBook && !isSuggestion) return;
+    if (!Array.isArray(qaPages) || !qaPages.length) return;
+    const settings = await getSettings(env);
+    if (isBook && !settingBool(settings, "year_badge_book")) return;
+    if (isSuggestion && !settingBool(settings, "year_badge_suggestion")) return;
+
+    const pqMaterials = await env.DB.prepare(
+      `SELECT id, title_bn, description_bn, body_text_bn FROM materials
+       WHERE subject_id = ? AND category = 'past_question'
+         AND is_published = 1
+         AND COALESCE(NULLIF(TRIM(status), ''), 'published') = 'published'
+       LIMIT 20`
+    ).bind(material.subject_id).all();
+    const pqRows = pqMaterials.results || [];
+    if (!pqRows.length) return;
+    const materialYears = new Map();
+    for (const row of pqRows) {
+      materialYears.set(String(row.id), extractExamYears(
+        [row.title_bn, row.description_bn, row.body_text_bn].join(" ")
+      ));
+    }
+    const pqIds = pqRows.map((r) => String(r.id));
+    const placeholders = pqIds.map(() => "?").join(",");
+    const chapters = await env.DB.prepare(
+      `SELECT id, material_id, chapter_number, title_bn, intro_bn
+       FROM material_chapters WHERE material_id IN (${placeholders}) LIMIT 200`
+    ).bind(...pqIds).all();
+    const chapterYears = new Map();
+    for (const ch of chapters.results || []) {
+      let years = new Set();
+      const chapterNumber = Number(ch.chapter_number);
+      if (chapterNumber >= 2010 && chapterNumber <= 2035) years.add(chapterNumber);
+      if (!years.size) years = extractExamYears([ch.title_bn, ch.intro_bn].join(" "));
+      if (!years.size) years = materialYears.get(String(ch.material_id)) || new Set();
+      chapterYears.set(String(ch.id), years);
+    }
+    if (!chapterYears.size) return;
+    const chapterIds = [...chapterYears.keys()];
+    const qaPlaceholders = chapterIds.map(() => "?").join(",");
+    const pqPages = await env.DB.prepare(
+      `SELECT chapter_id, qa_json FROM material_qa_pages
+       WHERE chapter_id IN (${qaPlaceholders}) LIMIT 300`
+    ).bind(...chapterIds).all();
+
+    const yearsByQuestion = new Map();
+    for (const page of pqPages.results || []) {
+      const pageYears = chapterYears.get(String(page.chapter_id)) || new Set();
+      let items = [];
+      try { items = JSON.parse(page.qa_json || "[]"); } catch { items = []; }
+      if (!Array.isArray(items)) continue;
+      for (const item of items.slice(0, 200)) {
+        const key = normalizeQuestionForMatch(item?.question);
+        if (!key) continue;
+        const years = new Set([...pageYears, ...extractExamYears(item?.question)]);
+        if (!years.size) continue;
+        if (!yearsByQuestion.has(key)) yearsByQuestion.set(key, new Set());
+        for (const y of years) yearsByQuestion.get(key).add(y);
+      }
+    }
+    if (!yearsByQuestion.size) return;
+
+    for (const page of qaPages) {
+      let items = [];
+      try { items = JSON.parse(page.qa_json || "[]"); } catch { continue; }
+      if (!Array.isArray(items)) continue;
+      let changed = false;
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const matched = yearsByQuestion.get(normalizeQuestionForMatch(item.question));
+        const years = new Set([...(matched || []), ...extractExamYears(item.question)]);
+        // A year printed inside the book question alone is also a badge,
+        // but only when the question matched a past paper OR the year is
+        // explicitly tagged; plain years in prose would be noise. The match
+        // check above already covers tagged past questions; keep it strict:
+        if (!matched || !years.size) continue;
+        item.examYears = [...years].sort((a, b) => b - a);
+        changed = true;
+      }
+      if (changed) page.qa_json = JSON.stringify(items);
+    }
+  } catch { /* badge is decorative; never break material detail */ }
+}
+
+// ---------- Version 3 public API ----------
+function audienceWhereClause(url) {
+  const courseId = String(url.searchParams.get("courseId") || "").trim();
+  const departmentId = String(url.searchParams.get("departmentId") || "").trim();
+  const yearNumber = Number(url.searchParams.get("yearNumber") || 0);
+  const clauses = [];
+  const binds = [];
+  if (courseId) { clauses.push("(course_id IS NULL OR course_id = ?)"); binds.push(courseId); }
+  if (departmentId) { clauses.push("(department_id IS NULL OR department_id = ?)"); binds.push(departmentId); }
+  if (yearNumber > 0) { clauses.push("(year_number IS NULL OR year_number = ?)"); binds.push(yearNumber); }
+  return { where: clauses.length ? " AND " + clauses.join(" AND ") : "", binds };
+}
+
+function publicNoticeView(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    body: truncateText(row.body || "", 2000),
+    sourceUrl: row.source_url || null,
+    category: row.category || "general",
+    courseId: row.course_id || null,
+    departmentId: row.department_id || null,
+    yearNumber: Number(row.year_number) > 0 ? Number(row.year_number) : null,
+    publishedAt: row.published_at || null,
+  };
+}
+
+async function handleV3PublicRoutes(request, env, path, url, ctx) {
+  if (request.method === "GET" && path === "app-config") {
+    return json({ ok: true, config: await publicAppConfig(env) }, 200, 60);
+  }
+
+  if (request.method === "GET" && path === "notices") {
+    await ensureV3Schema(env);
+    // Background hourly NU check; response is not blocked.
+    await maybeFetchNuNoticesOpportunistic(env, ctx);
+    const aud = audienceWhereClause(url);
+    const [nuRows, legacyRows] = await Promise.all([
+      env.DB.prepare(
+        `SELECT id, title, body, source_url, category, course_id, department_id,
+                year_number, published_at, created_at
+         FROM nu_notices WHERE status = 'published'${aud.where}
+         ORDER BY COALESCE(published_at, created_at) DESC LIMIT 50`
+      ).bind(...aud.binds).all(),
+      env.DB.prepare(
+        `SELECT id, title_bn AS title, body_bn AS body, published_at
+         FROM notices WHERE is_published = 1
+         ORDER BY published_at DESC LIMIT 50`
+      ).all().catch(() => ({ results: [] })),
+    ]);
+    const notices = [
+      ...(nuRows.results || []).map(publicNoticeView),
+      ...(legacyRows.results || []).map((row) => publicNoticeView({
+        ...row, source_url: null, category: "general",
+        course_id: null, department_id: null, year_number: null,
+      })),
+    ]
+      .sort((a, b) => String(b.publishedAt || "").localeCompare(String(a.publishedAt || "")))
+      .slice(0, 50);
+    return json({ ok: true, notices }, 200, 60);
+  }
+
+  if (request.method === "GET" && path === "jobs") {
+    await ensureV3Schema(env);
+    const rows = await env.DB.prepare(
+      `SELECT id, title, organization, deadline, apply_url, body, created_at
+       FROM job_circulars
+       WHERE deadline IS NULL OR TRIM(deadline) = '' OR date(deadline) >= date('now')
+       ORDER BY (deadline IS NULL OR TRIM(deadline) = '') ASC, deadline ASC, created_at DESC
+       LIMIT 50`
+    ).all();
+    return json({
+      ok: true,
+      jobs: (rows.results || []).map((r) => ({
+        id: r.id, title: r.title, organization: r.organization || "",
+        deadline: r.deadline || null, applyUrl: r.apply_url || "",
+        body: truncateText(r.body || "", 2000), createdAt: r.created_at,
+      })),
+    }, 200, 120);
+  }
+
+  if (request.method === "GET" && path === "events") {
+    await ensureV3Schema(env);
+    const aud = audienceWhereClause(url);
+    const rows = await env.DB.prepare(
+      `SELECT id, type, title, course_id, department_id, year_number, event_date, body
+       FROM exam_events
+       WHERE date(event_date) >= date('now')${aud.where}
+       ORDER BY event_date ASC LIMIT 50`
+    ).bind(...aud.binds).all();
+    return json({
+      ok: true,
+      events: (rows.results || []).map((r) => ({
+        id: r.id, type: r.type, title: r.title,
+        courseId: r.course_id || null, departmentId: r.department_id || null,
+        yearNumber: Number(r.year_number) > 0 ? Number(r.year_number) : null,
+        eventDate: r.event_date, body: truncateText(r.body || "", 1000),
+      })),
+    }, 200, 120);
+  }
+
+  if (request.method === "POST" && path === "error-reports") {
+    const settings = await getSettings(env);
+    if (!settingBool(settings, "error_report_enabled")) {
+      return json({ error: "ভুল জানানোর সুবিধা এখন বন্ধ আছে" }, 403);
+    }
+    const rlKey = "error-report:" + clientIp(request);
+    if (rateLimitExceeded(rlKey, 10, 60 * 60_000)) {
+      return json({ error: "অনেকবার পাঠানো হয়েছে, কিছুক্ষণ পর আবার চেষ্টা করুন" }, 429);
+    }
+    recordRateHit(rlKey, 60 * 60_000);
+    const body = await request.json().catch(() => ({}));
+    const question = truncateText(String(body.question || "").trim(), 1000);
+    const reason = truncateText(String(body.reason || "").trim(), 200);
+    const details = truncateText(String(body.details || "").trim(), 2000);
+    if (!question && !reason && !details) {
+      return json({ error: "ভুলের বিবরণ লিখুন" }, 400);
+    }
+    const authUser = await requireUser(request, env).catch(() => null);
+    const id = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO error_reports (id, material_id, chapter_id, question, reason, details, user_id, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open')`
+    ).bind(
+      id,
+      String(body.materialId || "").trim() || null,
+      String(body.chapterId || "").trim() || null,
+      question, reason, details,
+      authUser ? String(authUser.id) : null
+    ).run();
+    return json({ ok: true, id });
+  }
+
+  if (request.method === "POST" && path === "rating-clicked") {
+    const authUser = await requireUser(request, env);
+    if (!authUser) return json({ error: "লগইন প্রয়োজন" }, 401);
+    await ensureV3Schema(env);
+    await env.DB.prepare(
+      "UPDATE users SET rating_clicked_at = datetime('now') WHERE id = ?"
+    ).bind(String(authUser.id)).run();
+    return json({ ok: true });
+  }
+
+  // External cron entry point (Pages has no built-in cron). Admin key required.
+  if (request.method === "POST" && path === "cron/run") {
+    if (!isAdminAuthorized(request, env)) {
+      return json({ error: "Unauthorized admin key" }, 401);
+    }
+    return json(await runScheduledJobs(env));
+  }
+
+  return null;
+}
+
+// ---------- Version 3 admin API (inside the existing admin-auth block) ----------
+function adminNoticeView(row) {
+  return {
+    ...publicNoticeView(row),
+    body: row.body || "",
+    status: row.status,
+    source: row.source,
+    createdAt: row.created_at,
+  };
+}
+
+async function handleV3AdminRoutes(request, env, path, url) {
+  if (path === "admin/settings" && request.method === "GET") {
+    return json({ ok: true, settings: adminSettingsView(await getSettings(env)) });
+  }
+  if (path === "admin/settings" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const updates = {};
+    const boolFields = [
+      ["noticeReviewRequired", "notice_review_required"],
+      ["errorReportEnabled", "error_report_enabled"],
+      ["yearBadgeBook", "year_badge_book"],
+      ["yearBadgeSuggestion", "year_badge_suggestion"],
+    ];
+    for (const [camel, snake] of boolFields) {
+      if (camel in body) updates[snake] = body[camel] ? "1" : "0";
+      else if (snake in body) updates[snake] = body[snake] ? "1" : "0";
+    }
+    let unlockHours = null;
+    if ("unlockHours" in body || "unlock_hours" in body) {
+      unlockHours = Number(body.unlockHours ?? body.unlock_hours);
+      if (!(unlockHours > 0) || unlockHours > 168) {
+        return json({ error: "আনলক সময় ১ থেকে ১৬৮ ঘণ্টার মধ্যে দিন" }, 400);
+      }
+      updates.unlock_hours = String(unlockHours);
+    }
+    if ("latestVersionCode" in body || "latest_version_code" in body) {
+      const code = Number(body.latestVersionCode ?? body.latest_version_code);
+      if (!Number.isInteger(code) || code < 0) {
+        return json({ error: "সঠিক version code দিন" }, 400);
+      }
+      updates.latest_version_code = String(code);
+    }
+    if ("latestVersionName" in body || "latest_version_name" in body) {
+      updates.latest_version_name = truncateText(String(body.latestVersionName ?? body.latest_version_name ?? "").trim(), 40);
+    }
+    if ("updateMessage" in body || "update_message" in body) {
+      updates.update_message = truncateText(String(body.updateMessage ?? body.update_message ?? "").trim(), 500);
+    }
+    if ("adminAlertEmail" in body || "admin_alert_email" in body) {
+      const email = String(body.adminAlertEmail ?? body.admin_alert_email ?? "").trim();
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return json({ error: "সঠিক অ্যাডমিন ইমেইল দিন" }, 400);
+      }
+      updates.admin_alert_email = email;
+    }
+    if ("nuNoticeSourceUrl" in body || "nu_notice_source_url" in body) {
+      const sourceUrl = String(body.nuNoticeSourceUrl ?? body.nu_notice_source_url ?? "").trim();
+      if (!/^https?:\/\//i.test(sourceUrl)) {
+        return json({ error: "সঠিক NU নোটিশের ওয়েব ঠিকানা (URL) দিন" }, 400);
+      }
+      updates.nu_notice_source_url = sourceUrl;
+    }
+    await setSettings(env, updates);
+    // Keep ad_settings (the unlock source of truth) in sync.
+    if (unlockHours !== null) {
+      try {
+        await env.DB.prepare(
+          "UPDATE ad_settings SET unlock_duration_minutes = ? WHERE id = 1"
+        ).bind(Math.round(unlockHours * 60)).run();
+      } catch { /* ad_settings row may not exist before init-db */ }
+    }
+    return json({ ok: true, settings: adminSettingsView(await getSettings(env)) });
+  }
+
+  if (path === "admin/nu-notices" && request.method === "GET") {
+    await ensureV3Schema(env);
+    const status = String(url.searchParams.get("status") || "").trim();
+    const where = ["draft", "published", "rejected"].includes(status)
+      ? "WHERE status = ?" : "";
+    const stmt = env.DB.prepare(
+      `SELECT * FROM nu_notices ${where} ORDER BY created_at DESC LIMIT 100`
+    );
+    const rows = where ? await stmt.bind(status).all() : await stmt.all();
+    return json({ ok: true, notices: (rows.results || []).map(adminNoticeView) });
+  }
+
+  if (path === "admin/nu-notices/fetch" && request.method === "POST") {
+    return json(await fetchNuNotices(env));
+  }
+
+  if (path === "admin/nu-notices" && request.method === "POST") {
+    await ensureV3Schema(env);
+    const body = await request.json().catch(() => ({}));
+    const title = truncateText(String(body.title || "").trim(), 300);
+    if (!title) return json({ error: "নোটিশের শিরোনাম লিখুন" }, 400);
+    const sourceUrl = String(body.sourceUrl || "").trim() || null;
+    if (sourceUrl && !/^https?:\/\//i.test(sourceUrl)) {
+      return json({ error: "সঠিক লিংক (URL) দিন" }, 400);
+    }
+    const category = ["result", "routine", "form", "admission", "general"].includes(body.category)
+      ? body.category : classifyNotice(title).category;
+    const publish = body.publish === true;
+    const id = crypto.randomUUID();
+    const dedupeKey = sourceUrl
+      ? await sha256Hex(sourceUrl + "\n" + title)
+      : "manual:" + id;
+    const notice = {
+      id, title, body: truncateText(String(body.body || "").trim(), 5000),
+      source_url: sourceUrl, category,
+      course_id: String(body.courseId || "").trim() || null,
+      department_id: String(body.departmentId || "").trim() || null,
+      year_number: Number(body.yearNumber) > 0 ? Number(body.yearNumber) : null,
+      status: publish ? "published" : "draft",
+    };
+    const res = await env.DB.prepare(
+      `INSERT OR IGNORE INTO nu_notices
+         (id, source_url, title, body, category, course_id, department_id, year_number,
+          status, source, dedupe_key, published_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`
+    ).bind(
+      notice.id, notice.source_url, notice.title, notice.body, notice.category,
+      notice.course_id, notice.department_id, notice.year_number, notice.status,
+      dedupeKey, publish ? new Date().toISOString() : null
+    ).run();
+    if (!res.meta?.changes) {
+      return json({ error: "এই নোটিশটি আগেই যোগ করা হয়েছে" }, 409);
+    }
+    if (publish) await pushForNotice(env, notice);
+    return json({ ok: true, id, status: notice.status });
+  }
+
+  const approveMatch = path.match(/^admin\/nu-notices\/([^/]+)\/approve$/);
+  if (approveMatch && request.method === "POST") {
+    await ensureV3Schema(env);
+    const id = decodeURIComponent(approveMatch[1]);
+    const existing = await env.DB.prepare("SELECT * FROM nu_notices WHERE id = ?")
+      .bind(id).first();
+    if (!existing) return json({ error: "নোটিশ পাওয়া যায়নি" }, 404);
+    const body = await request.json().catch(() => ({}));
+    const notice = { ...existing };
+    if ("title" in body && String(body.title || "").trim()) {
+      notice.title = truncateText(String(body.title).trim(), 300);
+    }
+    if ("body" in body) notice.body = truncateText(String(body.body || "").trim(), 5000);
+    if ("category" in body && ["result", "routine", "form", "admission", "general"].includes(body.category)) {
+      notice.category = body.category;
+    }
+    if ("courseId" in body) notice.course_id = String(body.courseId || "").trim() || null;
+    if ("departmentId" in body) notice.department_id = String(body.departmentId || "").trim() || null;
+    if ("yearNumber" in body) {
+      notice.year_number = Number(body.yearNumber) > 0 ? Number(body.yearNumber) : null;
+    }
+    notice.status = "published";
+    notice.published_at = new Date().toISOString();
+    await env.DB.prepare(
+      `UPDATE nu_notices SET title = ?, body = ?, category = ?, course_id = ?,
+         department_id = ?, year_number = ?, status = 'published', published_at = ?
+       WHERE id = ?`
+    ).bind(
+      notice.title, notice.body || "", notice.category, notice.course_id,
+      notice.department_id, notice.year_number, notice.published_at, id
+    ).run();
+    await pushForNotice(env, notice);
+    return json({ ok: true, id, status: "published" });
+  }
+
+  const rejectMatch = path.match(/^admin\/nu-notices\/([^/]+)\/reject$/);
+  if (rejectMatch && request.method === "POST") {
+    await ensureV3Schema(env);
+    const id = decodeURIComponent(rejectMatch[1]);
+    const res = await env.DB.prepare(
+      "UPDATE nu_notices SET status = 'rejected' WHERE id = ?"
+    ).bind(id).run();
+    if (!res.meta?.changes) return json({ error: "নোটিশ পাওয়া যায়নি" }, 404);
+    return json({ ok: true, id, status: "rejected" });
+  }
+
+  if (path === "admin/error-reports" && request.method === "GET") {
+    await ensureV3Schema(env);
+    const status = String(url.searchParams.get("status") || "").trim();
+    const where = ["open", "resolved"].includes(status) ? "WHERE status = ?" : "";
+    const stmt = env.DB.prepare(
+      `SELECT id, material_id, chapter_id, question, reason, details, user_id, status, created_at
+       FROM error_reports ${where} ORDER BY created_at DESC LIMIT 100`
+    );
+    const rows = where ? await stmt.bind(status).all() : await stmt.all();
+    return json({
+      ok: true,
+      reports: (rows.results || []).map((r) => ({
+        id: r.id, materialId: r.material_id, chapterId: r.chapter_id,
+        question: r.question, reason: r.reason, details: r.details,
+        userId: r.user_id, status: r.status, createdAt: r.created_at,
+      })),
+    });
+  }
+
+  const resolveMatch = path.match(/^admin\/error-reports\/([^/]+)\/resolve$/);
+  if (resolveMatch && request.method === "POST") {
+    await ensureV3Schema(env);
+    const id = decodeURIComponent(resolveMatch[1]);
+    const res = await env.DB.prepare(
+      "UPDATE error_reports SET status = 'resolved' WHERE id = ?"
+    ).bind(id).run();
+    if (!res.meta?.changes) return json({ error: "রিপোর্ট পাওয়া যায়নি" }, 404);
+    return json({ ok: true, id, status: "resolved" });
+  }
+
+  if (path === "admin/jobs" && request.method === "GET") {
+    await ensureV3Schema(env);
+    const rows = await env.DB.prepare(
+      "SELECT * FROM job_circulars ORDER BY created_at DESC LIMIT 100"
+    ).all();
+    return json({
+      ok: true,
+      jobs: (rows.results || []).map((r) => ({
+        id: r.id, title: r.title, organization: r.organization || "",
+        deadline: r.deadline || null, applyUrl: r.apply_url || "",
+        body: r.body || "", createdAt: r.created_at,
+      })),
+    });
+  }
+  if (path === "admin/jobs" && request.method === "POST") {
+    await ensureV3Schema(env);
+    const body = await request.json().catch(() => ({}));
+    const title = truncateText(String(body.title || "").trim(), 300);
+    if (!title) return json({ error: "চাকরির শিরোনাম লিখুন" }, 400);
+    const applyUrl = String(body.applyUrl || "").trim();
+    if (applyUrl && !/^https?:\/\//i.test(applyUrl)) {
+      return json({ error: "সঠিক আবেদনের লিংক (URL) দিন" }, 400);
+    }
+    const id = String(body.id || "").trim() || crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO job_circulars (id, title, organization, deadline, apply_url, body)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET title = excluded.title,
+         organization = excluded.organization, deadline = excluded.deadline,
+         apply_url = excluded.apply_url, body = excluded.body`
+    ).bind(
+      id, title, truncateText(String(body.organization || "").trim(), 200),
+      String(body.deadline || "").trim() || null, applyUrl,
+      truncateText(String(body.body || "").trim(), 5000)
+    ).run();
+    return json({ ok: true, id });
+  }
+  const delJobMatch = path.match(/^admin\/jobs\/([^/]+)$/);
+  if (delJobMatch && request.method === "DELETE") {
+    await ensureV3Schema(env);
+    const res = await env.DB.prepare("DELETE FROM job_circulars WHERE id = ?")
+      .bind(decodeURIComponent(delJobMatch[1])).run();
+    if (!res.meta?.changes) return json({ error: "চাকরির বিজ্ঞপ্তি পাওয়া যায়নি" }, 404);
+    return json({ ok: true });
+  }
+
+  if (path === "admin/events" && request.method === "GET") {
+    await ensureV3Schema(env);
+    const rows = await env.DB.prepare(
+      "SELECT * FROM exam_events ORDER BY event_date ASC LIMIT 100"
+    ).all();
+    return json({
+      ok: true,
+      events: (rows.results || []).map((r) => ({
+        id: r.id, type: r.type, title: r.title,
+        courseId: r.course_id || null, departmentId: r.department_id || null,
+        yearNumber: Number(r.year_number) > 0 ? Number(r.year_number) : null,
+        eventDate: r.event_date, body: r.body || "", createdAt: r.created_at,
+        reminded7: !!Number(r.reminded_7), reminded3: !!Number(r.reminded_3),
+        reminded1: !!Number(r.reminded_1),
+      })),
+    });
+  }
+  if (path === "admin/events" && request.method === "POST") {
+    await ensureV3Schema(env);
+    const body = await request.json().catch(() => ({}));
+    const title = truncateText(String(body.title || "").trim(), 300);
+    const eventDate = String(body.eventDate || "").trim();
+    if (!title) return json({ error: "শিরোনাম লিখুন" }, 400);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
+      return json({ error: "সঠিক তারিখ দিন" }, 400);
+    }
+    const type = body.type === "form" ? "form" : "exam";
+    const id = String(body.id || "").trim() || crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO exam_events (id, type, title, course_id, department_id, year_number, event_date, body)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET type = excluded.type, title = excluded.title,
+         course_id = excluded.course_id, department_id = excluded.department_id,
+         year_number = excluded.year_number, event_date = excluded.event_date,
+         body = excluded.body`
+    ).bind(
+      id, type, title,
+      String(body.courseId || "").trim() || null,
+      String(body.departmentId || "").trim() || null,
+      Number(body.yearNumber) > 0 ? Number(body.yearNumber) : null,
+      eventDate, truncateText(String(body.body || "").trim(), 5000)
+    ).run();
+    return json({ ok: true, id });
+  }
+  const delEventMatch = path.match(/^admin\/events\/([^/]+)$/);
+  if (delEventMatch && request.method === "DELETE") {
+    await ensureV3Schema(env);
+    const res = await env.DB.prepare("DELETE FROM exam_events WHERE id = ?")
+      .bind(decodeURIComponent(delEventMatch[1])).run();
+    if (!res.meta?.changes) return json({ error: "তারিখটি পাওয়া যায়নি" }, 404);
+    return json({ ok: true });
+  }
+
+  return null;
+}
+
+// Version 3 admin UI is injected as an extra script so the existing
+// ADMIN_HTML string stays untouched. It adds drawer/dashboard entries and
+// five tabs (NU notices, V3 settings, jobs, events, error reports) using
+// the panel's existing classes and helpers (headers/esc/toBn/adminData).
+const ADMIN_V3_SCRIPT = `(function () {
+  if (window.__v3AdminInjected) return;
+  window.__v3AdminInjected = true;
+
+  var V3_TABS = ["v3notices", "v3settings", "v3jobs", "v3events", "v3errors"];
+  var v3TaxonomyCache = null;
+  var v3SettingsCache = null;
+
+  var CATEGORY_LABELS = {
+    result: "🎉 রেজাল্ট", routine: "🗓️ রুটিন", form: "📝 ফরম পূরণ",
+    admission: "🎓 ভর্তি", general: "🔔 সাধারণ নোটিশ"
+  };
+  var COURSE_LABELS = {
+    honours: "অনার্স", honours_pro: "অনার্স প্রফেশনাল", degree: "ডিগ্রি",
+    ba: "BA", bss: "BSS", bbs: "BBS", bsc: "BSC", masters: "মাস্টার্স",
+    prelim_masters: "প্রিলিমিনারি টু মাস্টার্স", bed: "বি.এড", llb: "এলএলবি"
+  };
+
+  function v3El(id) { return document.getElementById(id); }
+  function v3Status(id, msg, isError) {
+    var el = v3El(id);
+    if (!el) return;
+    el.textContent = msg || "";
+    el.style.color = isError ? "#b91c1c" : "";
+  }
+  async function v3Api(path, opts) {
+    opts = opts || {};
+    var res = await fetch(path, {
+      method: opts.method || "GET",
+      headers: headers(),
+      body: opts.body ? JSON.stringify(opts.body) : undefined
+    });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.error || "সার্ভারে সমস্যা হয়েছে");
+    return data;
+  }
+  async function v3Taxonomy() {
+    if (v3TaxonomyCache) return v3TaxonomyCache;
+    if (typeof adminData !== "undefined" && adminData && adminData.courses) {
+      v3TaxonomyCache = { courses: adminData.courses, departments: adminData.departments || [] };
+      return v3TaxonomyCache;
+    }
+    var res = await fetch("/api/bootstrap");
+    var data = await res.json().catch(function () { return {}; });
+    v3TaxonomyCache = { courses: data.courses || [], departments: data.departments || [] };
+    return v3TaxonomyCache;
+  }
+  function v3CourseName(id) {
+    if (!id) return "সব কোর্স";
+    var list = (v3TaxonomyCache && v3TaxonomyCache.courses) || [];
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i].name;
+    return COURSE_LABELS[id] || id;
+  }
+  function v3DeptName(id) {
+    if (!id) return "সব বিভাগ";
+    var list = (v3TaxonomyCache && v3TaxonomyCache.departments) || [];
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i].name_bn;
+    return id;
+  }
+  function v3YearName(y) {
+    if (!y) return "সব বর্ষ";
+    var names = { 1: "১ম বর্ষ", 2: "২য় বর্ষ", 3: "৩য় বর্ষ", 4: "৪র্থ বর্ষ" };
+    return names[y] || (toBn(y) + " বর্ষ");
+  }
+  function v3AudienceText(n) {
+    return v3CourseName(n.courseId) + " · " + v3DeptName(n.departmentId) + " · " + v3YearName(n.yearNumber);
+  }
+  function v3Options(items, selected, allLabel, labelFn) {
+    var html = '<option value="">' + esc(allLabel) + "</option>";
+    items.forEach(function (item) {
+      var value = typeof item === "string" ? item : item.id;
+      var label = labelFn ? labelFn(item) : value;
+      html += '<option value="' + esc(value) + '"' + (value === selected ? " selected" : "") + ">" + esc(label) + "</option>";
+    });
+    return html;
+  }
+  function v3CourseOptions(selected) {
+    var courses = (v3TaxonomyCache && v3TaxonomyCache.courses) || [];
+    if (!courses.length) {
+      courses = Object.keys(COURSE_LABELS).map(function (id) { return { id: id, name: COURSE_LABELS[id] }; });
+    }
+    return v3Options(courses, selected || "", "সব কোর্স (সবার জন্য)", function (c) { return COURSE_LABELS[c.id] || c.name; });
+  }
+  function v3DeptOptions(selected) {
+    var depts = (v3TaxonomyCache && v3TaxonomyCache.departments) || [];
+    return v3Options(depts, selected || "", "সব বিভাগ (সবার জন্য)", function (d) { return d.name_bn; });
+  }
+  function v3YearOptions(selected) {
+    var html = '<option value="">সব বর্ষ (সবার জন্য)</option>';
+    [1, 2, 3, 4].forEach(function (y) {
+      html += '<option value="' + y + '"' + (Number(selected) === y ? " selected" : "") + ">" + v3YearName(y) + "</option>";
+    });
+    return html;
+  }
+  function v3CategoryOptions(selected) {
+    return Object.keys(CATEGORY_LABELS).map(function (key) {
+      return '<option value="' + key + '"' + (key === selected ? " selected" : "") + ">" + CATEGORY_LABELS[key] + "</option>";
+    }).join("");
+  }
+  function v3FillTaxonomySelects() {
+    document.querySelectorAll("[data-v3-course]").forEach(function (sel) {
+      var v = sel.value; sel.innerHTML = v3CourseOptions(v); sel.value = v;
+    });
+    document.querySelectorAll("[data-v3-dept]").forEach(function (sel) {
+      var v = sel.value; sel.innerHTML = v3DeptOptions(v); sel.value = v;
+    });
+  }
+  function v3Empty(text) {
+    return '<div style="text-align:center;color:var(--muted);font-size:13px;padding:14px 8px;">' + esc(text) + "</div>";
+  }
+  function v3Head(title, sub) {
+    return '<div class="upload-head"><button class="back-btn" onclick="openTab(\'dashboard\')">‹</button>' +
+      '<div><div style="font-size:21px;font-weight:800;">' + title + "</div>" +
+      (sub ? '<div style="font-size:12.5px;color:var(--muted);margin-top:2px;">' + sub + "</div>" : "") +
+      "</div></div>";
+  }
+  function v3ToggleRow(id, title, sub, onchange) {
+    return '<label style="display:flex;align-items:flex-start;gap:10px;padding:12px;border-radius:14px;border:1px solid var(--border);background:#fff;cursor:pointer;color:var(--ink);font-weight:700;margin:0;">' +
+      '<input id="' + id + '" type="checkbox" style="width:18px;height:18px;margin-top:2px;flex-shrink:0;" onchange="' + onchange + '" />' +
+      '<span><span style="display:block;font-size:14px;">' + title + "</span>" +
+      '<span style="display:block;font-size:11.5px;color:var(--muted);font-weight:500;margin-top:2px;line-height:1.5;">' + sub + "</span></span></label>";
+  }
+
+  // ---------- Build sections ----------
+  function v3BuildSections() {
+    var main = document.querySelector("main.container");
+    if (!main) return;
+
+    var notices = document.createElement("section");
+    notices.id = "tab-v3notices";
+    notices.className = "hidden";
+    notices.style.cssText = "display:grid;gap:14px;";
+    notices.innerHTML =
+      v3Head("📰 NU নোটিশ", "জাতীয় বিশ্ববিদ্যালয়ের ওয়েবসাইট থেকে নোটিশ এসে এখানে জমা হয়") +
+      '<div class="card" style="border-color:#f3cfa4;background:#fffbf5;">' +
+        '<div style="font-weight:800;font-size:15.5px;color:#9a3412;">⚙️ নোটিশ সংগ্রহের নিয়ম</div>' +
+        v3ToggleRow("v3ReviewToggle", "প্রকাশের আগে আমার অনুমোদন লাগবে",
+          "চালু থাকলে নতুন নোটিশ খসড়া হিসেবে এখানে আসবে; আপনি ঠিক করে অনুমোদন দিলে ছাত্রদের কাছে যাবে। বন্ধ থাকলে নোটিশ সরাসরি প্রকাশ হয়ে সংশ্লিষ্ট ছাত্রদের পুশ যাবে।",
+          "v3SaveReviewToggle()") +
+        '<div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;">' +
+          '<div><label>NU নোটিশের ওয়েব ঠিকানা (source URL)</label><input id="v3SourceUrl" placeholder="https://www.nu.ac.bd/" /></div>' +
+          '<button class="btn-outline" onclick="v3SaveSourceUrl()">সেভ</button>' +
+        "</div>" +
+        '<button class="btn-coral" id="v3FetchBtn" onclick="v3FetchNow()">🔄 এখনই NU ওয়েবসাইট থেকে নোটিশ সংগ্রহ করুন</button>' +
+        '<div id="v3FetchStatus" class="status"></div>' +
+        '<div style="font-size:12px;color:var(--muted);line-height:1.55;">নতুন নোটিশ পেলেই আপনার ইমেইলে খবর যাবে। ছাত্ররা অ্যাপ খুললেও প্রতি ঘণ্টায় একবার নিজে নিজে যাচাই হয়।</div>' +
+      "</div>" +
+      '<div class="card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+          '<div style="font-weight:800;font-size:15.5px;">📥 অনুমোদনের অপেক্ষায় (খসড়া) <span id="v3DraftCount" class="badge-pill">০</span></div>' +
+          '<button class="btn-outline" style="padding:5px 10px;font-size:12px;" onclick="v3LoadNotices()">↻ রিফ্রেশ</button>' +
+        "</div>" +
+        '<div id="v3DraftList" style="display:grid;gap:12px;"></div>' +
+      "</div>" +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">✍️ নিজে নোটিশ যোগ করুন</div>' +
+        '<input id="v3mTitle" placeholder="নোটিশের শিরোনাম *" />' +
+        '<textarea id="v3mBody" rows="3" placeholder="বিস্তারিত (ঐচ্ছিক)"></textarea>' +
+        '<input id="v3mUrl" placeholder="মূল লিংক (ঐচ্ছিক, https://...)" />' +
+        '<div class="grid-2"><div><label>ধরন</label><select id="v3mCategory">' + v3CategoryOptions("general") + "</select></div>" +
+        '<div><label>বর্ষ</label><select id="v3mYear">' + v3YearOptions("") + "</select></div></div>" +
+        '<div class="grid-2"><div><label>কোর্স</label><select id="v3mCourse" data-v3-course></select></div>' +
+        '<div><label>বিভাগ</label><select id="v3mDept" data-v3-dept></select></div></div>' +
+        '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;"><input id="v3mPublish" type="checkbox" style="width:auto;" checked /><span>সরাসরি প্রকাশ করুন ও পুশ পাঠান</span></label>' +
+        '<button class="btn-sage" onclick="v3ManualNotice()">নোটিশ যোগ করুন</button>' +
+        '<div id="v3ManualStatus" class="status"></div>' +
+      "</div>" +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">✅ প্রকাশিত NU নোটিশ</div>' +
+        '<div id="v3PublishedList" style="display:grid;gap:8px;"></div>' +
+      "</div>";
+    main.appendChild(notices);
+
+    var settings = document.createElement("section");
+    settings.id = "tab-v3settings";
+    settings.className = "hidden";
+    settings.style.cssText = "display:grid;gap:14px;";
+    settings.innerHTML =
+      v3Head("🛠️ অ্যাপ সেটিংস (Version 3)", "এই পরিবর্তনগুলো অ্যাপ আপডেট ছাড়াই ছাত্রদের কাছে পৌঁছে যাবে") +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">⏰ বিজ্ঞাপন দেখে আনলকের সময়</div>' +
+        '<div><label>আনলক কত ঘণ্টা থাকবে</label><input id="v3UnlockHours" type="number" min="1" max="168" step="1" /></div>' +
+        '<div style="font-size:12px;color:var(--muted);line-height:1.55;">বিজ্ঞাপন সেটিংসের “আনলক সময় (মিনিট)”-এর সঙ্গে এটি নিজে নিজে মিলে থাকে।</div>' +
+      "</div>" +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">🎛️ সুবিধা চালু / বন্ধ</div>' +
+        v3ToggleRow("v3ErrorReportToggle", "ছাত্ররা ভুল জানাতে পারবে", "প্রশ্নের পাশে “ভুল জানান” সুবিধা চালু থাকবে।", "") +
+        v3ToggleRow("v3BadgeBookToggle", "বইয়ে প্রশ্নের সাল (badge) দেখাবে", "বোর্ড পরীক্ষায় আসা প্রশ্নের পাশে সাল দেখাবে, যেমন [২০২৩]।", "") +
+        v3ToggleRow("v3BadgeSugToggle", "সাজেশনে প্রশ্নের সাল (badge) দেখাবে", "সাজেশন ও সুপার সাজেশনের প্রশ্নের পাশে সাল দেখাবে।", "") +
+      "</div>" +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">📱 অ্যাপ আপডেটের খবর</div>' +
+        '<div class="grid-2"><div><label>সর্বশেষ Version Code</label><input id="v3LatestCode" type="number" min="0" /></div>' +
+        '<div><label>সর্বশেষ Version Name</label><input id="v3LatestName" placeholder="যেমন: 1.0.9" /></div></div>' +
+        '<div><label>আপডেটের বার্তা (ঐচ্ছিক)</label><textarea id="v3UpdateMsg" rows="2" placeholder="যেমন: নতুন নোটিশ ও চাকরির খবর যোগ হয়েছে, অ্যাপ আপডেট করুন"></textarea></div>' +
+        '<div style="font-size:12px;color:var(--muted);line-height:1.55;">Play Store-এ নতুন সংস্করণ ছাড়ার পর এখানে নম্বর বাড়িয়ে দিলে পুরনো অ্যাপের ছাত্ররা আপডেটের কথা জানতে পারবে।</div>' +
+      "</div>" +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">📧 অ্যাডমিন সতর্কবার্তার ইমেইল</div>' +
+        '<input id="v3AlertEmail" placeholder="nustudyhub360@gmail.com" />' +
+        '<div style="font-size:12px;color:var(--muted);line-height:1.55;">নতুন NU নোটিশ পেলে এই ইমেইলে খবর যাবে।</div>' +
+      "</div>" +
+      '<button class="btn-coral" onclick="v3SaveSettings()">সব সেটিংস সেভ করুন</button>' +
+      '<div id="v3SettingsStatus" class="status"></div>';
+    main.appendChild(settings);
+
+    var jobs = document.createElement("section");
+    jobs.id = "tab-v3jobs";
+    jobs.className = "hidden";
+    jobs.style.cssText = "display:grid;gap:14px;";
+    jobs.innerHTML =
+      v3Head("💼 চাকরির বিজ্ঞপ্তি", "ছাত্রদের জন্য চাকরির খবর যোগ করুন") +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">➕ নতুন চাকরি যোগ করুন</div>' +
+        '<input id="v3jTitle" placeholder="পদের নাম / শিরোনাম *" />' +
+        '<input id="v3jOrg" placeholder="প্রতিষ্ঠানের নাম" />' +
+        '<div class="grid-2"><div><label>আবেদনের শেষ তারিখ</label><input id="v3jDeadline" type="date" /></div>' +
+        '<div><label>আবেদনের লিংক</label><input id="v3jUrl" placeholder="https://..." /></div></div>' +
+        '<textarea id="v3jBody" rows="3" placeholder="বিস্তারিত (যোগ্যতা, বেতন ইত্যাদি)"></textarea>' +
+        '<button class="btn-coral" onclick="v3AddJob()">চাকরি প্রকাশ করুন</button>' +
+        '<div id="v3JobStatus" class="status"></div>' +
+      "</div>" +
+      '<div class="card"><div style="font-weight:800;font-size:15.5px;">📋 প্রকাশিত চাকরি</div>' +
+      '<div id="v3JobList" style="display:grid;gap:8px;"></div></div>';
+    main.appendChild(jobs);
+
+    var events = document.createElement("section");
+    events.id = "tab-v3events";
+    events.className = "hidden";
+    events.style.cssText = "display:grid;gap:14px;";
+    events.innerHTML =
+      v3Head("🗓️ পরীক্ষা / ফর্ম পূরণের তারিখ", "ফর্ম পূরণের তারিখের ৭, ৩ ও ১ দিন আগে সংশ্লিষ্ট ছাত্রদের নিজে নিজে মনে করিয়ে দেওয়া হবে") +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">➕ নতুন তারিখ যোগ করুন</div>' +
+        '<div class="grid-2"><div><label>ধরন</label><select id="v3eType"><option value="form">📝 ফর্ম পূরণ</option><option value="exam">✍️ পরীক্ষা</option></select></div>' +
+        '<div><label>তারিখ *</label><input id="v3eDate" type="date" /></div></div>' +
+        '<input id="v3eTitle" placeholder="শিরোনাম * (যেমন: অনার্স ৩য় বর্ষ ফর্ম পূরণের শেষ তারিখ)" />' +
+        '<div class="grid-2"><div><label>কোর্স</label><select id="v3eCourse" data-v3-course></select></div>' +
+        '<div><label>বিভাগ</label><select id="v3eDept" data-v3-dept></select></div></div>' +
+        '<div><label>বর্ষ</label><select id="v3eYear">' + v3YearOptions("") + "</select></div>" +
+        '<textarea id="v3eBody" rows="2" placeholder="বিস্তারিত (ঐচ্ছিক)"></textarea>' +
+        '<button class="btn-coral" onclick="v3AddEvent()">তারিখ যোগ করুন</button>' +
+        '<div id="v3EventStatus" class="status"></div>' +
+      "</div>" +
+      '<div class="card"><div style="font-weight:800;font-size:15.5px;">📋 সব তারিখ</div>' +
+      '<div id="v3EventList" style="display:grid;gap:8px;"></div></div>';
+    main.appendChild(events);
+
+    var errors = document.createElement("section");
+    errors.id = "tab-v3errors";
+    errors.className = "hidden";
+    errors.style.cssText = "display:grid;gap:14px;";
+    errors.innerHTML =
+      v3Head("🐞 ভুল রিপোর্ট", "ছাত্ররা প্রশ্নে ভুল পেলে এখানে জানাবে") +
+      '<div class="card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+          '<div style="font-weight:800;font-size:15.5px;">📥 নতুন রিপোর্ট <span id="v3ErrorCount" class="badge-pill">০</span></div>' +
+          '<button class="btn-outline" style="padding:5px 10px;font-size:12px;" onclick="v3LoadErrors()">↻ রিফ্রেশ</button>' +
+        "</div>" +
+        '<div id="v3ErrorList" style="display:grid;gap:10px;"></div>' +
+      "</div>";
+    main.appendChild(errors);
+  }
+
+  function v3AddNav() {
+    var drawer = v3El("drawerPanel");
+    if (drawer) {
+      [
+        ["v3notices", "📰 NU নোটিশ (অনুমোদন)"],
+        ["v3settings", "🛠️ অ্যাপ সেটিংস (V3)"],
+        ["v3jobs", "💼 চাকরির বিজ্ঞপ্তি"],
+        ["v3events", "🗓️ পরীক্ষা / ফর্মের তারিখ"],
+        ["v3errors", "🐞 ভুল রিপোর্ট"]
+      ].forEach(function (item) {
+        var btn = document.createElement("button");
+        btn.className = "drawer-item";
+        btn.textContent = item[1];
+        btn.onclick = function () { openTab(item[0]); closeDrawer(); };
+        drawer.appendChild(btn);
+      });
+    }
+    var list = document.querySelector("#tab-dashboard .action-list");
+    if (list) {
+      [
+        ["v3notices", "📰", "#eef4fb", "NU নোটিশ", "NU ওয়েবসাইটের নোটিশ যাচাই ও প্রকাশ"],
+        ["v3jobs", "💼", "#fdf3e3", "চাকরির বিজ্ঞপ্তি", "ছাত্রদের জন্য চাকরির খবর"],
+        ["v3events", "🗓️", "#eef5ee", "পরীক্ষা / ফর্মের তারিখ", "৭/৩/১ দিন আগে মনে করিয়ে দেবে"],
+        ["v3errors", "🐞", "#fdecec", "ভুল রিপোর্ট", "ছাত্রদের জানানো ভুল দেখুন"],
+        ["v3settings", "🛠️", "#f3eefb", "অ্যাপ সেটিংস (V3)", "আনলক সময়, সাল badge, আপডেট"]
+      ].forEach(function (item) {
+        var card = document.createElement("button");
+        card.className = "action-card";
+        card.innerHTML = '<span class="action-icon" style="background:' + item[2] + ';">' + item[1] + "</span>" +
+          '<span><span class="action-title">' + item[3] + '</span><span class="action-sub" style="display:block;">' + item[4] + "</span></span>" +
+          '<span class="chev">›</span>';
+        card.onclick = function () { openTab(item[0]); };
+        list.appendChild(card);
+      });
+    }
+  }
+
+  // ---------- Tab routing ----------
+  var originalOpenTab = window.openTab;
+  window.openTab = function (name, navBtn) {
+    if (V3_TABS.indexOf(name) !== -1) {
+      document.querySelectorAll('[id^="tab-"]').forEach(function (sec) { sec.classList.add("hidden"); });
+      var target = v3El("tab-" + name);
+      if (target) target.classList.remove("hidden");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      if (name === "v3notices") v3LoadNotices();
+      if (name === "v3settings") v3LoadSettings();
+      if (name === "v3jobs") v3LoadJobs();
+      if (name === "v3events") v3LoadEvents();
+      if (name === "v3errors") v3LoadErrors();
+      return;
+    }
+    V3_TABS.forEach(function (t) {
+      var sec = v3El("tab-" + t);
+      if (sec) sec.classList.add("hidden");
+    });
+    if (originalOpenTab) originalOpenTab(name, navBtn);
+  };
+
+  // ---------- NU notices ----------
+  window.v3LoadNotices = async function () {
+    var draftList = v3El("v3DraftList");
+    var pubList = v3El("v3PublishedList");
+    if (draftList) draftList.innerHTML = v3Empty("লোড হচ্ছে…");
+    try {
+      await v3Taxonomy();
+      v3FillTaxonomySelects();
+      var settingsData = await v3Api("/api/admin/settings");
+      v3SettingsCache = settingsData.settings;
+      v3El("v3ReviewToggle").checked = !!v3SettingsCache.noticeReviewRequired;
+      v3El("v3SourceUrl").value = v3SettingsCache.nuNoticeSourceUrl || "";
+      var data = await v3Api("/api/admin/nu-notices");
+      var drafts = data.notices.filter(function (n) { return n.status === "draft"; });
+      var published = data.notices.filter(function (n) { return n.status === "published"; });
+      v3El("v3DraftCount").textContent = toBn(drafts.length);
+      draftList.innerHTML = drafts.length ? drafts.map(v3DraftCard).join("")
+        : v3Empty("অনুমোদনের অপেক্ষায় কোনো নোটিশ নেই। উপরের বাটনে এখনই সংগ্রহ করে দেখতে পারেন।");
+      pubList.innerHTML = published.length ? published.map(v3PublishedRow).join("")
+        : v3Empty("এখনো কোনো NU নোটিশ প্রকাশ হয়নি।");
+    } catch (err) {
+      if (draftList) draftList.innerHTML = v3Empty("লোড করা যায়নি: " + err.message);
+    }
+  };
+
+  function v3DraftCard(n) {
+    var id = esc(n.id);
+    return '<div style="border:1px solid #f3cfa4;background:#fffbf5;border-radius:16px;padding:13px;display:grid;gap:9px;">' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+        '<span class="badge-pill" style="background:#fdeeda;color:#9a3412;">' + esc(CATEGORY_LABELS[n.category] || n.category) + "</span>" +
+        '<span class="badge-pill">' + esc(n.source === "auto" ? "🤖 NU ওয়েবসাইট থেকে" : "✍️ নিজে যোগ করা") + "</span>" +
+        '<span style="font-size:11.5px;color:var(--muted);">' + esc(String(n.createdAt || "").slice(0, 10)) + "</span>" +
+      "</div>" +
+      '<div><label>আসল শিরোনাম (NU ওয়েবসাইটে যেমন আছে)</label>' +
+        '<div style="font-size:14px;font-weight:700;line-height:1.5;">' + esc(n.title) + "</div>" +
+        (n.sourceUrl ? '<a href="' + esc(n.sourceUrl) + '" target="_blank" rel="noopener" style="font-size:12.5px;color:#2563eb;word-break:break-all;">🔗 মূল নোটিশ খুলুন</a>' : "") +
+      "</div>" +
+      '<div style="background:#eef4fb;border-radius:12px;padding:10px 12px;font-size:12.5px;line-height:1.6;">' +
+        "<b>🤖 মেশিন যা বুঝেছে:</b> " + esc(CATEGORY_LABELS[n.category] || n.category) + " · " + esc(v3AudienceText(n)) +
+        '<br /><span style="color:var(--muted);">ভুল থাকলে নিচে ঠিক করে অনুমোদন দিন। যাদের জন্য নোটিশ, শুধু তারাই পুশ পাবে; “সব” রাখলে সবাই পাবে।</span>' +
+      "</div>" +
+      '<div><label>শিরোনাম (ছাত্ররা এটাই দেখবে)</label><input id="v3n-title-' + id + '" value="' + esc(n.title) + '" /></div>' +
+      '<div><label>বিস্তারিত (ঐচ্ছিক)</label><textarea id="v3n-body-' + id + '" rows="2" placeholder="ছাত্রদের জন্য বাড়তি তথ্য লিখতে পারেন">' + esc(n.body || "") + "</textarea></div>" +
+      '<div class="grid-2"><div><label>ধরন</label><select id="v3n-cat-' + id + '">' + v3CategoryOptions(n.category) + "</select></div>" +
+      '<div><label>বর্ষ</label><select id="v3n-year-' + id + '">' + v3YearOptions(n.yearNumber) + "</select></div></div>" +
+      '<div class="grid-2"><div><label>কোর্স</label><select id="v3n-course-' + id + '">' + v3CourseOptions(n.courseId) + "</select></div>" +
+      '<div><label>বিভাগ</label><select id="v3n-dept-' + id + '">' + v3DeptOptions(n.departmentId) + "</select></div></div>" +
+      '<div style="display:grid;grid-template-columns:1fr auto;gap:8px;">' +
+        '<button class="btn-sage" onclick="v3ApproveNotice(\'' + id + '\')">✅ অনুমোদন ও প্রকাশ করুন</button>' +
+        '<button class="btn-danger" onclick="v3RejectNotice(\'' + id + '\')">🗑️ বাদ দিন</button>' +
+      "</div>" +
+      '<div id="v3n-status-' + id + '" class="status"></div>' +
+    "</div>";
+  }
+
+  function v3PublishedRow(n) {
+    return '<div style="border:1px solid var(--border);border-radius:14px;padding:11px 13px;display:grid;gap:4px;">' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+        '<span class="badge-pill">' + esc(CATEGORY_LABELS[n.category] || n.category) + "</span>" +
+        '<span style="font-size:11.5px;color:var(--muted);">' + esc(v3AudienceText(n)) + " · " + esc(String(n.publishedAt || n.createdAt || "").slice(0, 10)) + "</span>" +
+      "</div>" +
+      '<div style="font-size:14px;font-weight:700;line-height:1.5;">' + esc(n.title) + "</div>" +
+      (n.sourceUrl ? '<a href="' + esc(n.sourceUrl) + '" target="_blank" rel="noopener" style="font-size:12.5px;color:#2563eb;word-break:break-all;">🔗 মূল নোটিশ</a>' : "") +
+    "</div>";
+  }
+
+  window.v3SaveReviewToggle = async function () {
+    var checked = v3El("v3ReviewToggle").checked;
+    try {
+      await v3Api("/api/admin/settings", { method: "POST", body: { noticeReviewRequired: checked } });
+      v3Status("v3FetchStatus", checked
+        ? "✅ অনুমোদনের নিয়ম চালু — নতুন নোটিশ খসড়া হিসেবে আসবে।"
+        : "✅ অনুমোদন ছাড়াই নোটিশ সরাসরি প্রকাশ হবে ও পুশ যাবে।");
+    } catch (err) {
+      v3El("v3ReviewToggle").checked = !checked;
+      v3Status("v3FetchStatus", "⚠️ " + err.message, true);
+    }
+  };
+  window.v3SaveSourceUrl = async function () {
+    try {
+      await v3Api("/api/admin/settings", { method: "POST", body: { nuNoticeSourceUrl: v3El("v3SourceUrl").value.trim() } });
+      v3Status("v3FetchStatus", "✅ ওয়েব ঠিকানা সেভ হয়েছে।");
+    } catch (err) { v3Status("v3FetchStatus", "⚠️ " + err.message, true); }
+  };
+  window.v3FetchNow = async function () {
+    var btn = v3El("v3FetchBtn");
+    btn.disabled = true;
+    btn.textContent = "⏳ NU ওয়েবসাইট যাচাই হচ্ছে…";
+    v3Status("v3FetchStatus", "");
+    try {
+      var data = await v3Api("/api/admin/nu-notices/fetch", { method: "POST", body: {} });
+      if (!data.ok) throw new Error(data.error || "সংগ্রহ করা যায়নি");
+      v3Status("v3FetchStatus", data.inserted
+        ? "✅ " + toBn(data.inserted) + "টি নতুন নোটিশ পাওয়া গেছে (" + toBn(data.drafts) + "টি খসড়া, " + toBn(data.published) + "টি প্রকাশিত)।"
+        : "✅ যাচাই শেষ — নতুন কোনো নোটিশ নেই।");
+      await v3LoadNotices();
+    } catch (err) {
+      v3Status("v3FetchStatus", "⚠️ " + err.message + " — কিছুক্ষণ পর আবার চেষ্টা করুন।", true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🔄 এখনই NU ওয়েবসাইট থেকে নোটিশ সংগ্রহ করুন";
+    }
+  };
+  window.v3ApproveNotice = async function (id) {
+    try {
+      await v3Api("/api/admin/nu-notices/" + encodeURIComponent(id) + "/approve", {
+        method: "POST",
+        body: {
+          title: v3El("v3n-title-" + id).value.trim(),
+          body: v3El("v3n-body-" + id).value.trim(),
+          category: v3El("v3n-cat-" + id).value,
+          courseId: v3El("v3n-course-" + id).value || null,
+          departmentId: v3El("v3n-dept-" + id).value || null,
+          yearNumber: Number(v3El("v3n-year-" + id).value) || null
+        }
+      });
+      v3Status("v3FetchStatus", "✅ নোটিশ প্রকাশ হয়েছে ও সংশ্লিষ্ট ছাত্রদের পুশ গেছে।");
+      await v3LoadNotices();
+    } catch (err) { v3Status("v3n-status-" + id, "⚠️ " + err.message, true); }
+  };
+  window.v3RejectNotice = async function (id) {
+    if (!confirm("এই নোটিশটি বাদ দেবেন? ছাত্ররা এটি দেখতে পাবে না।")) return;
+    try {
+      await v3Api("/api/admin/nu-notices/" + encodeURIComponent(id) + "/reject", { method: "POST", body: {} });
+      await v3LoadNotices();
+    } catch (err) { v3Status("v3n-status-" + id, "⚠️ " + err.message, true); }
+  };
+  window.v3ManualNotice = async function () {
+    var title = v3El("v3mTitle").value.trim();
+    if (!title) { v3Status("v3ManualStatus", "⚠️ শিরোনাম লিখুন।", true); return; }
+    try {
+      var data = await v3Api("/api/admin/nu-notices", {
+        method: "POST",
+        body: {
+          title: title,
+          body: v3El("v3mBody").value.trim(),
+          sourceUrl: v3El("v3mUrl").value.trim(),
+          category: v3El("v3mCategory").value,
+          courseId: v3El("v3mCourse").value || null,
+          departmentId: v3El("v3mDept").value || null,
+          yearNumber: Number(v3El("v3mYear").value) || null,
+          publish: v3El("v3mPublish").checked
+        }
+      });
+      v3Status("v3ManualStatus", data.status === "published"
+        ? "✅ নোটিশ প্রকাশ হয়েছে ও পুশ গেছে।"
+        : "✅ খসড়া হিসেবে যোগ হয়েছে — উপরে অনুমোদন দিন।");
+      v3El("v3mTitle").value = ""; v3El("v3mBody").value = ""; v3El("v3mUrl").value = "";
+      await v3LoadNotices();
+    } catch (err) { v3Status("v3ManualStatus", "⚠️ " + err.message, true); }
+  };
+
+  // ---------- Settings ----------
+  window.v3LoadSettings = async function () {
+    try {
+      var data = await v3Api("/api/admin/settings");
+      var s = data.settings;
+      v3SettingsCache = s;
+      v3El("v3UnlockHours").value = s.unlockHours;
+      v3El("v3ErrorReportToggle").checked = !!s.errorReportEnabled;
+      v3El("v3BadgeBookToggle").checked = !!s.yearBadgeBook;
+      v3El("v3BadgeSugToggle").checked = !!s.yearBadgeSuggestion;
+      v3El("v3LatestCode").value = s.latestVersionCode;
+      v3El("v3LatestName").value = s.latestVersionName || "";
+      v3El("v3UpdateMsg").value = s.updateMessage || "";
+      v3El("v3AlertEmail").value = s.adminAlertEmail || "";
+    } catch (err) { v3Status("v3SettingsStatus", "⚠️ " + err.message, true); }
+  };
+  window.v3SaveSettings = async function () {
+    try {
+      await v3Api("/api/admin/settings", {
+        method: "POST",
+        body: {
+          unlockHours: Number(v3El("v3UnlockHours").value),
+          errorReportEnabled: v3El("v3ErrorReportToggle").checked,
+          yearBadgeBook: v3El("v3BadgeBookToggle").checked,
+          yearBadgeSuggestion: v3El("v3BadgeSugToggle").checked,
+          latestVersionCode: Number(v3El("v3LatestCode").value),
+          latestVersionName: v3El("v3LatestName").value.trim(),
+          updateMessage: v3El("v3UpdateMsg").value.trim(),
+          adminAlertEmail: v3El("v3AlertEmail").value.trim()
+        }
+      });
+      v3Status("v3SettingsStatus", "✅ সব সেটিংস সেভ হয়েছে।");
+    } catch (err) { v3Status("v3SettingsStatus", "⚠️ " + err.message, true); }
+  };
+
+  // ---------- Jobs ----------
+  window.v3LoadJobs = async function () {
+    var list = v3El("v3JobList");
+    list.innerHTML = v3Empty("লোড হচ্ছে…");
+    try {
+      var data = await v3Api("/api/admin/jobs");
+      list.innerHTML = data.jobs.length ? data.jobs.map(function (j) {
+        return '<div style="border:1px solid var(--border);border-radius:14px;padding:11px 13px;display:grid;gap:4px;">' +
+          '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">' +
+            '<div style="font-size:14.5px;font-weight:800;line-height:1.45;">' + esc(j.title) + "</div>" +
+            '<button class="btn-danger" onclick="v3DeleteJob(\'' + esc(j.id) + '\')">🗑️</button></div>' +
+          '<div style="font-size:12.5px;color:var(--muted);">' + esc(j.organization || "") +
+            (j.deadline ? " · শেষ তারিখ: " + esc(j.deadline) : "") + "</div>" +
+          (j.body ? '<div style="font-size:13px;line-height:1.55;">' + esc(j.body) + "</div>" : "") +
+          (j.applyUrl ? '<a href="' + esc(j.applyUrl) + '" target="_blank" rel="noopener" style="font-size:12.5px;color:#2563eb;word-break:break-all;">🔗 আবেদনের লিংক</a>' : "") +
+        "</div>";
+      }).join("") : v3Empty("এখনো কোনো চাকরির বিজ্ঞপ্তি যোগ হয়নি।");
+    } catch (err) { list.innerHTML = v3Empty("লোড করা যায়নি: " + err.message); }
+  };
+  window.v3AddJob = async function () {
+    var title = v3El("v3jTitle").value.trim();
+    if (!title) { v3Status("v3JobStatus", "⚠️ পদের নাম / শিরোনাম লিখুন।", true); return; }
+    try {
+      await v3Api("/api/admin/jobs", {
+        method: "POST",
+        body: {
+          title: title, organization: v3El("v3jOrg").value.trim(),
+          deadline: v3El("v3jDeadline").value || null,
+          applyUrl: v3El("v3jUrl").value.trim(), body: v3El("v3jBody").value.trim()
+        }
+      });
+      v3Status("v3JobStatus", "✅ চাকরির বিজ্ঞপ্তি প্রকাশ হয়েছে।");
+      ["v3jTitle", "v3jOrg", "v3jDeadline", "v3jUrl", "v3jBody"].forEach(function (id) { v3El(id).value = ""; });
+      await v3LoadJobs();
+    } catch (err) { v3Status("v3JobStatus", "⚠️ " + err.message, true); }
+  };
+  window.v3DeleteJob = async function (id) {
+    if (!confirm("এই চাকরির বিজ্ঞপ্তিটি মুছে ফেলবেন?")) return;
+    try {
+      await v3Api("/api/admin/jobs/" + encodeURIComponent(id), { method: "DELETE" });
+      await v3LoadJobs();
+    } catch (err) { v3Status("v3JobStatus", "⚠️ " + err.message, true); }
+  };
+
+  // ---------- Events ----------
+  window.v3LoadEvents = async function () {
+    var list = v3El("v3EventList");
+    list.innerHTML = v3Empty("লোড হচ্ছে…");
+    try {
+      await v3Taxonomy();
+      v3FillTaxonomySelects();
+      var data = await v3Api("/api/admin/events");
+      list.innerHTML = data.events.length ? data.events.map(function (e) {
+        var reminded = e.type === "form"
+          ? '<div style="font-size:11.5px;color:var(--muted);">মনে করানো: ৭ দিন ' + (e.reminded7 ? "✅" : "⏳") +
+            " · ৩ দিন " + (e.reminded3 ? "✅" : "⏳") + " · ১ দিন " + (e.reminded1 ? "✅" : "⏳") + "</div>"
+          : "";
+        return '<div style="border:1px solid var(--border);border-radius:14px;padding:11px 13px;display:grid;gap:4px;">' +
+          '<div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">' +
+            '<div style="font-size:14.5px;font-weight:800;line-height:1.45;">' +
+              (e.type === "form" ? "📝 " : "✍️ ") + esc(e.title) + "</div>" +
+            '<button class="btn-danger" onclick="v3DeleteEvent(\'' + esc(e.id) + '\')">🗑️</button></div>' +
+          '<div style="font-size:12.5px;color:var(--muted);">📅 ' + esc(e.eventDate) + " · " + esc(v3AudienceText(e)) + "</div>" +
+          (e.body ? '<div style="font-size:13px;line-height:1.55;">' + esc(e.body) + "</div>" : "") +
+          reminded +
+        "</div>";
+      }).join("") : v3Empty("এখনো কোনো তারিখ যোগ হয়নি।");
+    } catch (err) { list.innerHTML = v3Empty("লোড করা যায়নি: " + err.message); }
+  };
+  window.v3AddEvent = async function () {
+    var title = v3El("v3eTitle").value.trim();
+    var date = v3El("v3eDate").value;
+    if (!title || !date) { v3Status("v3EventStatus", "⚠️ শিরোনাম ও তারিখ দিন।", true); return; }
+    try {
+      await v3Api("/api/admin/events", {
+        method: "POST",
+        body: {
+          type: v3El("v3eType").value, title: title, eventDate: date,
+          courseId: v3El("v3eCourse").value || null,
+          departmentId: v3El("v3eDept").value || null,
+          yearNumber: Number(v3El("v3eYear").value) || null,
+          body: v3El("v3eBody").value.trim()
+        }
+      });
+      v3Status("v3EventStatus", "✅ তারিখ যোগ হয়েছে। ফর্ম পূরণ হলে ৭/৩/১ দিন আগে ছাত্রদের মনে করিয়ে দেওয়া হবে।");
+      v3El("v3eTitle").value = ""; v3El("v3eDate").value = ""; v3El("v3eBody").value = "";
+      await v3LoadEvents();
+    } catch (err) { v3Status("v3EventStatus", "⚠️ " + err.message, true); }
+  };
+  window.v3DeleteEvent = async function (id) {
+    if (!confirm("এই তারিখটি মুছে ফেলবেন?")) return;
+    try {
+      await v3Api("/api/admin/events/" + encodeURIComponent(id), { method: "DELETE" });
+      await v3LoadEvents();
+    } catch (err) { v3Status("v3EventStatus", "⚠️ " + err.message, true); }
+  };
+
+  // ---------- Error reports ----------
+  window.v3LoadErrors = async function () {
+    var list = v3El("v3ErrorList");
+    list.innerHTML = v3Empty("লোড হচ্ছে…");
+    try {
+      var data = await v3Api("/api/admin/error-reports");
+      var open = data.reports.filter(function (r) { return r.status === "open"; });
+      var done = data.reports.filter(function (r) { return r.status !== "open"; });
+      v3El("v3ErrorCount").textContent = toBn(open.length);
+      var render = function (r) {
+        var isOpen = r.status === "open";
+        return '<div style="border:1px solid ' + (isOpen ? "#f3c4c4" : "var(--border)") + ";background:" + (isOpen ? "#fff7f7" : "#fff") + ';border-radius:14px;padding:12px 13px;display:grid;gap:6px;">' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+            '<span class="badge-pill" style="' + (isOpen ? "background:#fde2e2;color:#b91c1c;" : "") + '">' + (isOpen ? "🐞 নতুন" : "✅ ঠিক করা হয়েছে") + "</span>" +
+            (r.reason ? '<span class="badge-pill">' + esc(r.reason) + "</span>" : "") +
+            '<span style="font-size:11.5px;color:var(--muted);">' + esc(String(r.createdAt || "").slice(0, 16)) + "</span>" +
+          "</div>" +
+          (r.question ? '<div style="font-size:14px;font-weight:700;line-height:1.55;">' + esc(r.question) + "</div>" : "") +
+          (r.details ? '<div style="font-size:13px;line-height:1.55;">' + esc(r.details) + "</div>" : "") +
+          '<div style="font-size:11.5px;color:var(--muted);word-break:break-all;">' +
+            (r.materialId ? "Material: " + esc(r.materialId) + " " : "") +
+            (r.chapterId ? "· Chapter: " + esc(r.chapterId) : "") +
+            (r.userId ? " · লগইন করা ছাত্র" : " · গেস্ট") + "</div>" +
+          (isOpen ? '<button class="btn-sage" onclick="v3ResolveError(\'' + esc(r.id) + '\')">✅ ঠিক করা হয়েছে বলে চিহ্নিত করুন</button>' : "") +
+        "</div>";
+      };
+      list.innerHTML = (open.length || done.length)
+        ? open.map(render).join("") + done.map(render).join("")
+        : v3Empty("কোনো ভুল রিপোর্ট নেই। 🎉");
+    } catch (err) { list.innerHTML = v3Empty("লোড করা যায়নি: " + err.message); }
+  };
+  window.v3ResolveError = async function (id) {
+    try {
+      await v3Api("/api/admin/error-reports/" + encodeURIComponent(id) + "/resolve", { method: "POST", body: {} });
+      await v3LoadErrors();
+    } catch (err) { alert(err.message); }
+  };
+
+  v3BuildSections();
+  v3AddNav();
+})();
+`;
+function renderAdminHtml() {
+  return ADMIN_HTML.replace("</body>", "<script>" + ADMIN_V3_SCRIPT + "</scr" + "ipt></body>");
+}
+
+async function handleApi(request, env, ctx) {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS });
   }
@@ -936,6 +2716,9 @@ async function handleApi(request, env) {
     }
 
   await ensurePhase2Schema(env.DB);
+
+  const v3PublicResponse = await handleV3PublicRoutes(request, env, path, url, ctx);
+  if (v3PublicResponse) return v3PublicResponse;
 
   // ---------- PUBLIC BOOTSTRAP & CATALOG ----------
   if (request.method === "GET" && path === "bootstrap") {
@@ -990,6 +2773,8 @@ async function handleApi(request, env) {
       : adSettings;
 
     await attachSubjectOfferings(env.DB, subjects.results);
+    let appConfig = null;
+    try { appConfig = await publicAppConfig(env); } catch { appConfig = null; }
     for (const m of materials.results || []) {
       m.status = materialStatusOf(m);
       m.access_type = String(m.access_type || "free");
@@ -1007,6 +2792,7 @@ async function handleApi(request, env) {
         notices: notices.results,
         adSettings: safeAdSettings,
         googleWebClientId,
+        config: appConfig,
       },
       200,
       60
@@ -1094,6 +2880,8 @@ async function handleApi(request, env) {
         .all();
       qaPages = qaRes.results;
     }
+
+    await attachExamYears(env, material, qaPages);
 
     const quizRes = await env.DB.prepare(
       "SELECT id, subject_id, question_bn, options_json FROM quiz_questions WHERE subject_id = ?"
@@ -1198,10 +2986,11 @@ async function handleApi(request, env) {
     const yearNumber = Number(url.searchParams.get("yearNumber") || 0);
     // Guests receive everything. Signed-in students only receive their own
     // course/department (and year) updates plus "all" announcements.
-    let where = "1 = 1";
+    // audience_type='admin' rows are admin alerts only: never in the feed.
+    let where = "COALESCE(audience_type, 'all') <> 'admin'";
     const binds = [];
     if (!isGuest) {
-      where = `(
+      where = `(COALESCE(audience_type, 'all') <> 'admin' AND (
         COALESCE(audience_type, 'all') = 'all'
         OR (audience_type = 'course' AND (audience_course_id IS NULL OR audience_course_id = ?))
         OR (audience_type = 'department' AND (audience_department_id IS NULL OR audience_department_id = ?))
@@ -1209,7 +2998,7 @@ async function handleApi(request, env) {
             AND (audience_course_id IS NULL OR audience_course_id = ?)
             AND (audience_department_id IS NULL OR audience_department_id = ?)
             AND (audience_year_number IS NULL OR audience_year_number = ?))
-      )`;
+      ))`;
       binds.push(courseId, departmentId, courseId, departmentId, yearNumber);
     }
     const rows = await env.DB.prepare(
@@ -2515,6 +4304,9 @@ async function handleApi(request, env) {
       return json({ ok: true });
     }
 
+    const v3AdminResponse = await handleV3AdminRoutes(request, env, path, url);
+    if (v3AdminResponse) return v3AdminResponse;
+
     if (request.method === "PUT" && path === "admin/ad-settings") {
       const body = (await request.json());
       try {
@@ -2556,6 +4348,12 @@ async function handleApi(request, env) {
           body.hidePartAAnswers === false ? 0 : 1
         )
         .run();
+      // Keep the V3 unlock_hours setting in sync with ad_settings.
+      try {
+        await setSettings(env, {
+          unlock_hours: String(Math.round((Number(body.unlockDurationMinutes || 240) / 60) * 100) / 100),
+        });
+      } catch { /* settings sync is best-effort */ }
       return json({ ok: true });
     }
   }
@@ -2607,10 +4405,10 @@ const HTML_HEADERS = {
 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
-      return handleApi(request, env);
+      return handleApi(request, env, ctx);
     }
     const legalPath = url.pathname.replace(/\/+$/, '') || '/';
     if (LEGAL_PAGES[legalPath]) {
@@ -2635,8 +4433,15 @@ export default {
       });
     }
     if (url.pathname === '/admin' || url.pathname === '/admin/' || url.pathname === '/admin/index.html') {
-      return new Response(ADMIN_HTML, { status: 200, headers: HTML_HEADERS });
+      return new Response(renderAdminHtml(), { status: 200, headers: HTML_HEADERS });
     }
     return new Response(renderStudentHtml(), { status: 200, headers: HTML_HEADERS });
+  },
+  // Cloudflare Pages has no cron triggers today; this handler is ready for a
+  // Workers deployment, and POST /api/cron/run covers external cron meanwhile.
+  async scheduled(event, env, ctx) {
+    const job = runScheduledJobs(env);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
+    else await job;
   }
 };
