@@ -1249,8 +1249,8 @@ const V3_SETTING_DEFAULTS = {
   error_report_enabled: "1",
   year_badge_book: "1",
   year_badge_suggestion: "1",
-  latest_version_code: "14",
-  latest_version_name: "1.1.3",
+  latest_version_code: "15",
+  latest_version_name: "1.1.4",
   update_message: "",
   admin_alert_email: "nustudyhub360@gmail.com",
   nu_notice_source_url: "https://www.nu.ac.bd/",
@@ -1342,13 +1342,14 @@ async function ensureV3Schema(env) {
       await db.prepare("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)")
         .bind(key, value).run();
     }
-    // Version 7 app-config floor: only raise the old seeded defaults
-    // (10 / 1.0.9); a deliberately newer admin value is never lowered.
+    // Version 1 (restarted) app-config floor: raise older seeded
+    // defaults so old installs see the update popup; a deliberately
+    // newer admin value is never lowered.
     await db.prepare(
-      "UPDATE app_settings SET value = '1.1.3' WHERE key = 'latest_version_name' AND value IN ('1.0.9', '')"
+      "UPDATE app_settings SET value = '1.1.4' WHERE key = 'latest_version_name' AND value IN ('1.0.9', '1.1.3', '')"
     ).run();
     await db.prepare(
-      "UPDATE app_settings SET value = '14' WHERE key = 'latest_version_code' AND CAST(value AS INTEGER) < 14"
+      "UPDATE app_settings SET value = '15' WHERE key = 'latest_version_code' AND CAST(value AS INTEGER) < 15"
     ).run();
   } catch { /* settings table race; getSettings falls back to defaults */ }
   if (usersReady) v3SchemaEnsured = true;
@@ -1407,8 +1408,8 @@ async function publicAppConfig(env) {
     errorReportEnabled: settingBool(settings, "error_report_enabled"),
     yearBadgeBook: settingBool(settings, "year_badge_book"),
     yearBadgeSuggestion: settingBool(settings, "year_badge_suggestion"),
-    latestVersionCode: Number(settings.latest_version_code) || 14,
-    latestVersionName: String(settings.latest_version_name || "1.1.3"),
+    latestVersionCode: Number(settings.latest_version_code) || 15,
+    latestVersionName: String(settings.latest_version_name || "1.1.4"),
     updateMessage: String(settings.update_message || ""),
     playStoreUrl: validPlayStoreUrl(settings.play_store_url),
   };
@@ -1428,8 +1429,8 @@ function adminSettingsView(settings) {
     errorReportEnabled: settingBool(settings, "error_report_enabled"),
     yearBadgeBook: settingBool(settings, "year_badge_book"),
     yearBadgeSuggestion: settingBool(settings, "year_badge_suggestion"),
-    latestVersionCode: Number(settings.latest_version_code) || 14,
-    latestVersionName: String(settings.latest_version_name || "1.1.3"),
+    latestVersionCode: Number(settings.latest_version_code) || 15,
+    latestVersionName: String(settings.latest_version_name || "1.1.4"),
     updateMessage: String(settings.update_message || ""),
     adminAlertEmail: String(settings.admin_alert_email || ""),
     nuNoticeSourceUrl: String(settings.nu_notice_source_url || ""),
@@ -3339,7 +3340,7 @@ const ADMIN_V3_SCRIPT = `(function () {
       '<div class="card">' +
         '<div style="font-weight:800;font-size:15.5px;">📱 অ্যাপ আপডেটের খবর</div>' +
         '<div class="grid-2"><div><label>সর্বশেষ Version Code</label><input id="v3LatestCode" type="number" min="0" /></div>' +
-        '<div><label>সর্বশেষ Version Name</label><input id="v3LatestName" placeholder="যেমন: 1.1.3" /></div></div>' +
+        '<div><label>সর্বশেষ Version Name</label><input id="v3LatestName" placeholder="যেমন: 1.1.4" /></div></div>' +
         '<div><label>আপডেটের বার্তা (ঐচ্ছিক)</label><textarea id="v3UpdateMsg" rows="2" placeholder="যেমন: নতুন নোটিশ ও চাকরির খবর যোগ হয়েছে, অ্যাপ আপডেট করুন"></textarea></div>' +
         '<div style="font-size:12px;color:var(--muted);line-height:1.55;">Play Store-এ নতুন সংস্করণ ছাড়ার পর এখানে নম্বর বাড়িয়ে দিলে পুরনো অ্যাপের ছাত্ররা আপডেটের কথা জানতে পারবে।</div>' +
       "</div>" +
