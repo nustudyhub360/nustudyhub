@@ -796,14 +796,14 @@ async function emitPushNotification(db, opts) {
 const DEPARTMENT_TAXONOMY = {
   honours: { years: [1, 2, 3, 4], departments: ["bangla", "english", "political_science", "economics", "sociology", "accounting", "management", "marketing", "math", "physics", "chemistry"] },
   honours_pro: { years: [1, 2, 3, 4], departments: ["cse", "accounting", "management", "marketing"] },
-  degree: { years: [1, 2, 3], departments: ["general_arts", "general_social", "general_business", "general_science", "bangla", "english", "political_science", "economics", "sociology", "accounting", "management", "marketing", "math", "physics", "chemistry"] },
-  ba: { years: [1, 2, 3], departments: ["general_arts", "bangla", "english", "political_science"] },
-  bss: { years: [1, 2, 3], departments: ["general_social", "political_science", "economics", "sociology"] },
-  bbs: { years: [1, 2, 3], departments: ["general_business", "accounting", "management", "marketing"] },
-  bsc: { years: [1, 2, 3], departments: ["general_science", "math", "physics", "chemistry"] },
+  degree: { years: [1, 2, 3], departments: ["bangla", "english", "history", "islamic_history", "philosophy", "islamic_studies", "political_science", "sociology", "social_work", "geography", "psychology", "economics", "accounting", "management", "marketing", "finance", "math", "physics", "chemistry", "botany", "zoology"] },
+  ba: { years: [1, 2, 3], departments: ["bangla", "english", "history", "islamic_history", "philosophy", "islamic_studies", "political_science", "sociology", "social_work", "geography", "psychology"] },
+  bss: { years: [1, 2, 3], departments: ["history", "islamic_history", "philosophy", "islamic_studies", "political_science", "sociology", "social_work", "geography", "psychology", "economics"] },
+  bbs: { years: [1, 2, 3], departments: ["accounting", "management", "marketing", "finance", "economics"] },
+  bsc: { years: [1, 2, 3], departments: ["math", "physics", "chemistry", "botany", "zoology", "economics"] },
   masters: { years: [1], departments: ["bangla", "english", "political_science", "economics", "sociology", "accounting", "management", "marketing", "math", "physics", "chemistry", "cse"] },
   prelim_masters: { years: [1], departments: ["bangla", "english", "political_science", "economics", "sociology", "accounting", "management", "marketing", "math", "physics", "chemistry", "cse"] },
-  bed: { years: [1], departments: ["general_arts", "bangla", "english", "math"] },
+  bed: { years: [1], departments: ["bangla", "english", "math"] },
   llb: { years: [1, 2], departments: ["political_science", "english"] },
 };
 
@@ -892,6 +892,18 @@ async function ensurePhase2Schema(db) {
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_subjects_code_unique ON subjects(code) WHERE code IS NOT NULL AND TRIM(code) <> ''"
     ).run();
   } catch { /* duplicate legacy codes; API check still guards new writes */ }
+  // Real Degree departments (Md. bug 2027-01-01): general_* are branch
+  // containers; these are the departments students actually pick.
+  try {
+    await db.prepare(
+      `INSERT OR IGNORE INTO departments (id, name_bn, name_en, is_active) VALUES
+       ('history','ইতিহাস','History',1),('islamic_history','ইসলামের ইতিহাস','Islamic History',1),
+       ('philosophy','দর্শন','Philosophy',1),('islamic_studies','ইসলামিক স্টাডিজ','Islamic Studies',1),
+       ('social_work','সমাজকর্ম','Social Work',1),('finance','ফিন্যান্স','Finance',1),
+       ('botany','উদ্ভিদবিজ্ঞান','Botany',1),('zoology','প্রাণিবিজ্ঞান','Zoology',1),
+       ('geography','ভূগোল','Geography',1),('psychology','মনোবিজ্ঞান','Psychology',1)`
+    ).run();
+  } catch { /* best-effort */ }
   // Taxonomy seed: INSERT OR IGNORE only, and only for courses/departments
   // that actually exist, so live data is never deleted or overwritten.
   try {
