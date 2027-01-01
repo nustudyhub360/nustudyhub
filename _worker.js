@@ -1262,6 +1262,8 @@ const V3_SETTING_DEFAULTS = {
   home_banner_enabled: "1",
   // Md. 2027-01-01: admin homepage type-card order (JSON category ids).
   home_card_order: "[]",
+  // Md. 2027-01-01: support chatbot tab on/off from admin.
+  support_chat_enabled: "1",
   // Internal bookkeeping (not exposed in admin settings UI):
   nu_notice_last_fetch_at: "",
   nu_notice_fetch_fail_alert_at: "",
@@ -1316,6 +1318,12 @@ async function ensureV3Schema(env) {
     "CREATE INDEX IF NOT EXISTS idx_exam_events_date ON exam_events(event_date)",
     // Declined auto notices/jobs: row is deleted, dedupe_key stays here so
     // the hourly collector never re-adds the same item.
+    `CREATE TABLE IF NOT EXISTS support_waitlist (
+       id TEXT PRIMARY KEY, email TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '',
+       query TEXT NOT NULL DEFAULT '', notified INTEGER NOT NULL DEFAULT 0,
+       created_at TEXT NOT NULL DEFAULT (datetime('now'))
+     )`,
+    "CREATE INDEX IF NOT EXISTS idx_support_waitlist_topic ON support_waitlist(topic, notified)",
     `CREATE TABLE IF NOT EXISTS declined_items (
        dedupe_key TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '',
        created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -1501,7 +1509,41 @@ function homeBannerView(settings) {
   };
 }
 
+// Support chatbot waitlist (Md. 2027-01-01): student leaves an email
+// for something not yet in the app; when it arrives we auto-email.
+async function notifySupportWaitlist(env, topics, title) {
+  try {
+    await ensureV3Schema(env);
+    const rows = await env.DB.prepare(
+      "SELECT id, email, topic, query FROM support_waitlist WHERE notified = 0 LIMIT 200"
+    ).all();
+    const titleLc = String(title || "").toLowerCase();
+    for (const row of rows.results || []) {
+      const topicMatch = topics.includes(String(row.topic || ""));
+      const queryWords = String(row.query || "").toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 4);
+      const queryMatch = queryWords.some((w) => titleLc.includes(w));
+      if (!topicMatch && !queryMatch) continue;
+      const sent = (await sendBrevoEmail(
+        env, row.email,
+        "NU Study Hub — আপনি যা খুঁজছিলেন তা এসেছে",
+        `<div style="font-family:sans-serif;padding:16px">` +
+          `<h2>আসসালামু আলাইকুম!</h2>` +
+          `<p>আপনি NU Study Hub-এ যা খুঁজছিলেন তা এখন এসেছে:</p>` +
+          `<p><b>${String(title || "").replace(/[<>&"]/g, "")}</b></p>` +
+          `<p>অ্যাপ খুললেই পেয়ে যাবেন। ধন্যবাদ!</p></div>`,
+      )).sent;
+      if (sent) {
+        await env.DB.prepare(
+          "UPDATE support_waitlist SET notified = 1 WHERE id = ?"
+        ).bind(row.id).run();
+      }
+    }
+  } catch { /* waitlist email must never break publishing */ }
+}
+
 async function publicAppConfig(env) {
+
   const settings = await getSettings(env);
   let unlockMinutes = Number(settings.unlock_hours) > 0
     ? Math.round(Number(settings.unlock_hours) * 60) : 240;
@@ -1528,6 +1570,7 @@ async function publicAppConfig(env) {
     rewardedAdCount: rewardedAdCount(settings),
     homeBanner: homeBannerView(settings),
     homeCardOrder: homeCardOrderView(settings),
+    supportChatEnabled: settingBool(settings, "support_chat_enabled"),
   };
 }
 
@@ -1559,6 +1602,7 @@ function adminSettingsView(settings) {
     homeBannerLink: homeBannerView(settings).linkUrl,
     homeBannerEnabled: homeBannerView(settings).enabled,
     homeCardOrder: homeCardOrderView(settings),
+    supportChatEnabled: settingBool(settings, "support_chat_enabled"),
   };
 }
 
@@ -2773,6 +2817,27 @@ async function handleV3PublicRoutes(request, env, path, url, ctx) {
     }, 200, 120);
   }
 
+  if (request.method === "POST" && path === "support/waitlist") {
+    await ensureV3Schema(env);
+    const body = await readJson(request).catch(() => ({}));
+    const email = String(body.email || "").trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return json({ error: "সঠিক ইমেইল দিন" }, 400);
+    }
+    const rlKey = "waitlist:" + clientIp(request);
+    if (rateLimitExceeded(rlKey, 20, 60 * 60_000)) {
+      return json({ error: "অনেকবার চেষ্টা হয়েছে, পরে আবার চেষ্টা করুন" }, 429);
+    }
+    recordRateHit(rlKey, 60 * 60_000);
+    await env.DB.prepare(
+      "INSERT INTO support_waitlist (id, email, topic, query) VALUES (?, ?, ?, ?)"
+    ).bind(
+      crypto.randomUUID(), email,
+      truncateText(String(body.topic || "").trim(), 60),
+      truncateText(String(body.query || "").trim(), 300),
+    ).run();
+    return json({ ok: true });
+  }
   if (request.method === "POST" && path === "error-reports") {
     const settings = await getSettings(env);
     if (!settingBool(settings, "error_report_enabled")) {
@@ -2924,6 +2989,7 @@ async function handleV3AdminRoutes(request, env, path, url) {
       ["errorReportEnabled", "error_report_enabled"],
       ["yearBadgeBook", "year_badge_book"],
       ["yearBadgeSuggestion", "year_badge_suggestion"],
+      ["supportChatEnabled", "support_chat_enabled"],
     ];
     for (const [camel, snake] of boolFields) {
       if (camel in body) updates[snake] = parseBoolValue(body[camel]) ? "1" : "0";
@@ -3186,6 +3252,11 @@ async function handleV3AdminRoutes(request, env, path, url) {
     ).run();
     // Student notice: push as before. Teacher notice: published silently.
     const pushSent = await pushForNotice(env, notice);
+    await notifySupportWaitlist(
+      env,
+      ["notice", String(notice.category || "")],
+      notice.title,
+    );
     return json({
       ok: true, id, status: "published",
       audienceLabel: notice.audience_label, pushSent,
@@ -3484,6 +3555,9 @@ async function handleV3AdminRoutes(request, env, path, url) {
       });
       if (type === "form") await runFormReminders(env).catch(() => null);
     }
+    if (!existing) {
+      await notifySupportWaitlist(env, ["routine", "notice"], title);
+    }
     return json({ ok: true, id });
   }
   const delEventMatch = path.match(/^admin\/events\/([^/]+)$/);
@@ -3729,6 +3803,7 @@ const ADMIN_V3_SCRIPT = `(function () {
         v3ToggleRow("v3ErrorReportToggle", "ছাত্ররা মতামত দিতে পারবে", "প্রশ্নের নিচে “মতামত দিন” সুবিধা চালু থাকবে।", "") +
         v3ToggleRow("v3BadgeBookToggle", "বইয়ে প্রশ্নের সাল (badge) দেখাবে", "বোর্ড পরীক্ষায় আসা প্রশ্নের পাশে সাল দেখাবে, যেমন [২০২৩]।", "") +
         v3ToggleRow("v3BadgeSugToggle", "সাজেশনে প্রশ্নের সাল (badge) দেখাবে", "সাজেশন ও সুপার সাজেশনের প্রশ্নের পাশে সাল দেখাবে।", "") +
+        v3ToggleRow("v3SupportChatToggle", "💬 সাপোর্ট চ্যাটবট চালু থাকবে", "চালু থাকলে অ্যাপের নিচের মেনুতে Support থাকবে; বন্ধ করলে ছাত্ররা চ্যাট দেখতে পাবে না।", "") +
       "</div>" +
       '<div class="card">' +
         '<div style="font-weight:800;font-size:15.5px;">📱 অ্যাপ আপডেটের খবর</div>' +
@@ -4295,6 +4370,7 @@ const ADMIN_V3_SCRIPT = `(function () {
       v3El("v3ErrorReportToggle").checked = !!s.errorReportEnabled;
       v3El("v3BadgeBookToggle").checked = !!s.yearBadgeBook;
       v3El("v3BadgeSugToggle").checked = !!s.yearBadgeSuggestion;
+      if (v3El("v3SupportChatToggle")) v3El("v3SupportChatToggle").checked = s.supportChatEnabled !== false;
       v3El("v3LatestCode").value = s.latestVersionCode;
       v3El("v3LatestName").value = s.latestVersionName || "";
       v3El("v3UpdateMsg").value = s.updateMessage || "";
@@ -4319,6 +4395,7 @@ const ADMIN_V3_SCRIPT = `(function () {
           errorReportEnabled: v3El("v3ErrorReportToggle").checked,
           yearBadgeBook: v3El("v3BadgeBookToggle").checked,
           yearBadgeSuggestion: v3El("v3BadgeSugToggle").checked,
+          supportChatEnabled: v3El("v3SupportChatToggle") ? v3El("v3SupportChatToggle").checked : true,
           latestVersionCode: Number(v3El("v3LatestCode").value),
           latestVersionName: v3El("v3LatestName").value.trim(),
           updateMessage: v3El("v3UpdateMsg").value.trim(),
@@ -6071,6 +6148,16 @@ async function handleApi(request, env, ctx) {
           throttleSeconds: existingMat && wasPublished ? 3600 : 0,
         }, subjectRow);
       }
+      if (!existingMat && status === "published") {
+        const topicByCategory = {
+          book: "book", suggestion: "suggestion",
+          super_suggestion: "suggestion", past_question: "question",
+        };
+        await notifySupportWaitlist(
+          env, [topicByCategory[category] || "content"],
+          titleBn.trim(),
+        );
+      }
       return json({ ok: true, id, subjectId, status, accessType, warning: subjectWarning || undefined });
     }
 
@@ -6863,7 +6950,7 @@ async function renderStudentHtml(env) {
 // Public Play Store compliance pages. Support email set (nustudyhub360@gmail.com); re-check before
 // replaced with the real support address before Play submission.
 const LEGAL_PAGES = {
-  "/privacy": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>গোপনীয়তা নীতি — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>গোপনীয়তা নীতি (Privacy Policy)</h1>\n<p class=\"muted\">সর্বশেষ হালনাগাদ: ডিসেম্বর ২০২৬ · Last updated: December 2026</p>\n<p>NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের শিক্ষার্থীদের পড়াশোনায় সাহায্যের জন্য তৈরি একটি স্বাধীন অ্যাপ। এই নীতিতে আমরা কী তথ্য সংগ্রহ করি, কেন করি এবং আপনার অধিকার কী, তা বলা হয়েছে।</p>\n<h2>আমরা যে তথ্য সংগ্রহ করি</h2>\n<ul>\n<li><b>অ্যাকাউন্ট তথ্য:</b> নাম, ইমেইল ঠিকানা, পাসওয়ার্ডের নিরাপদ হ্যাশ (আসল পাসওয়ার্ড আমরা দেখতে পাই না), Google দিয়ে লগইন করলে Google অ্যাকাউন্টের পরিচয় নম্বর।</li>\n<li><b>শিক্ষা তথ্য:</b> কোর্স, বিভাগ, বর্ষ, প্রোফাইল ছবি (আপনি আপলোড করলে), পরীক্ষা/মডেল টেস্টের ফলাফল।</li>\n<li><b>ডিভাইসে থাকা তথ্য:</b> পড়ার অগ্রগতি ও ক্যাশ আপনার ফোনে থাকে; বিজ্ঞাপন দেখে আনলক করার অবস্থা ও পরীক্ষার ফলাফল আমাদের সার্ভারে সংরক্ষিত হয়।</li>\n<li><b>বিজ্ঞাপন তথ্য:</b> Google AdMob বিজ্ঞাপন দেখানোর জন্য Advertising ID, IP থেকে আনুমানিক অবস্থান, অ্যাপ ব্যবহারের তথ্য ও ডিভাইস/ডায়াগনস্টিক তথ্য সংগ্রহ করতে পারে।</li>\n<li><b>নোটিফিকেশন তথ্য:</b> push notification পাঠানোর জন্য আপনার ডিভাইসের Firebase (FCM) টোকেন এবং আপনার কোর্স/বিভাগ/বর্ষ সংরক্ষিত হয়, যাতে শুধু আপনার কোর্সের নোটিশই পাঠানো যায়। গেস্ট অবস্থায় সব নোটিশ পাঠানো হতে পারে। অ্যাপ থেকে নোটিফিকেশন বন্ধ করা যায়।</li>\n<li><b>ভুল রিপোর্ট:</b> কোনো প্রশ্নে ভুল জানালে সেই প্রশ্ন, আপনার লেখা বিবরণ এবং (লগইন থাকলে) আপনার অ্যাকাউন্টের পরিচয় সংরক্ষিত হয়, যাতে ভুলটি যাচাই করে ঠিক করা যায়।</li>\n<li><b>ডিভাইস/ব্রাউজারে থাকা তথ্য:</b> অ্যাপে SharedPreferences এবং ওয়েবে localStorage-এ লগইন অবস্থা, পড়ার অগ্রগতি, বুকমার্ক ও ক্যাশ থাকে।</li>\n<li><b>কারিগরি তথ্য:</b> সার্ভার লগে IP ঠিকানা ও অনুরোধের সময় থাকতে পারে (Cloudflare)।</li>\n</ul>\n<h2>তথ্য ব্যবহারের উদ্দেশ্য</h2>\n<p>অ্যাকাউন্ট চালানো, আপনার কোর্স অনুযায়ী কন্টেন্ট দেখানো, পরীক্ষার ফল সংরক্ষণ, পাসওয়ার্ড রিসেটের OTP পাঠানো, নোটিশ পাঠানো এবং বিজ্ঞাপনের মাধ্যমে ফ্রি সেবা চালিয়ে যাওয়া। আমরা আপনার ব্যক্তিগত তথ্য বিক্রি করি না।</p>\n<h2>তৃতীয় পক্ষের সেবা</h2>\n<ul>\n<li><b>Google AdMob:</b> বিজ্ঞাপন ও সম্মতি (consent) ব্যবস্থাপনা।</li>\n<li><b>Google Sign-In:</b> Google দিয়ে লগইনের জন্য।</li>\n<li><b>Brevo:</b> OTP/পাসওয়ার্ড রিসেট ইমেইল পাঠানোর জন্য (আপনার নাম ও ইমেইল ঠিকানা)।</li>\n<li><b>Firebase Cloud Messaging (Google):</b> অ্যাপ বন্ধ থাকলেও push notification পৌঁছে দেওয়ার জন্য ডিভাইস টোকেন ব্যবহৃত হয়।</li>\n<li><b>Cloudflare:</b> হোস্টিং, ডাটাবেস (D1) ও ফাইল সংরক্ষণ (R2)।</li>\n</ul>\n<h2>তথ্য সংরক্ষণ ও মুছে ফেলা</h2>\n<p>অ্যাকাউন্ট থাকা পর্যন্ত তথ্য রাখা হয়। আপনি যেকোনো সময় অ্যাপের প্রোফাইল থেকে অথবা <a href=\"/delete-account\">অ্যাকাউন্ট মোছার পেজ</a> থেকে অ্যাকাউন্ট ও সংশ্লিষ্ট তথ্য স্থায়ীভাবে মুছে ফেলতে পারেন।</p>\n<h2>শিশুদের গোপনীয়তা</h2>\n<p>এই অ্যাপ বিশ্ববিদ্যালয় পর্যায়ের শিক্ষার্থীদের জন্য; ১৩ বছরের কম বয়সীদের জন্য নয়।</p>\n<h2>যোগাযোগ</h2>\n<p>গোপনীয়তা সংক্রান্ত প্রশ্নে যোগাযোগ: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Privacy Policy</h1>\n<p class=\"muted\">Last updated: December 2026</p>\n<p>NU Study Hub is an independent app made to help students of the National University of Bangladesh with their studies. This policy explains what information we collect, why we collect it, and what your rights are.</p>\n<h2>Information we collect</h2>\n<ul>\n<li><b>Account information:</b> your name, email address, a secure hash of your password (we cannot see your actual password), and, if you log in with Google, your Google account ID.</li>\n<li><b>Study information:</b> your course, department, year, profile photo (if you upload one), and exam/model test results.</li>\n<li><b>Information kept on your device:</b> your reading progress and cache stay on your phone; your ad-unlock status and exam results are stored on our server.</li>\n<li><b>Advertising information:</b> Google AdMob may collect your Advertising ID, approximate location derived from your IP address, app-usage information, and device/diagnostic information in order to show ads.</li>\n<li><b>Notification information:</b> your device Firebase (FCM) token and your course/department/year are stored so push notifications can be sent only for your course. In guest mode all notices may be sent. Notifications can be turned off in the app.</li>\n<li><b>Error reports:</b> if you report a mistake in a question, that question, your description and (when logged in) your account identity are stored so the error can be checked and fixed.</li>\n<li><b>On-device/browser storage:</b> login state, reading progress, bookmarks and cache are kept in SharedPreferences in the app and localStorage on the web.</li>\n<li><b>Technical information:</b> server logs may contain your IP address and the time of requests (Cloudflare).</li>\n</ul>\n<h2>How we use information</h2>\n<p>To run your account, show content for your course, save your exam results, send password-reset OTPs, send notices, and keep the service free through advertising. We do not sell your personal information.</p>\n<h2>Third-party services</h2>\n<ul>\n<li><b>Google AdMob:</b> advertising and consent management.</li>\n<li><b>Google Sign-In:</b> for logging in with Google.</li>\n<li><b>Brevo:</b> for sending OTP/password-reset emails (your name and email address).</li>\n<li><b>Firebase Cloud Messaging (Google):</b> device tokens are used to deliver push notifications even when the app is closed.</li>\n<li><b>Cloudflare:</b> hosting, database (D1), and file storage (R2).</li>\n</ul>\n<h2>Data retention and deletion</h2>\n<p>Your information is kept for as long as your account exists. You can permanently delete your account and its associated information at any time from your profile in the app or from the <a href=\"/delete-account\">account deletion page</a>.</p>\n<h2>Children's privacy</h2>\n<p>This app is for university-level students; it is not intended for children under 13.</p>\n<h2>Contact</h2>\n<p>For privacy-related questions, contact: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
+  "/privacy": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>গোপনীয়তা নীতি — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>গোপনীয়তা নীতি (Privacy Policy)</h1>\n<p class=\"muted\">সর্বশেষ হালনাগাদ: ডিসেম্বর ২০২৬ · Last updated: December 2026</p>\n<p>NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের শিক্ষার্থীদের পড়াশোনায় সাহায্যের জন্য তৈরি একটি স্বাধীন অ্যাপ। এই নীতিতে আমরা কী তথ্য সংগ্রহ করি, কেন করি এবং আপনার অধিকার কী, তা বলা হয়েছে।</p>\n<h2>আমরা যে তথ্য সংগ্রহ করি</h2>\n<ul>\n<li><b>অ্যাকাউন্ট তথ্য:</b> নাম, ইমেইল ঠিকানা, পাসওয়ার্ডের নিরাপদ হ্যাশ (আসল পাসওয়ার্ড আমরা দেখতে পাই না), Google দিয়ে লগইন করলে Google অ্যাকাউন্টের পরিচয় নম্বর।</li>\n<li><b>শিক্ষা তথ্য:</b> কোর্স, বিভাগ, বর্ষ, প্রোফাইল ছবি (আপনি আপলোড করলে), পরীক্ষা/মডেল টেস্টের ফলাফল।</li>\n<li><b>ডিভাইসে থাকা তথ্য:</b> পড়ার অগ্রগতি ও ক্যাশ আপনার ফোনে থাকে; বিজ্ঞাপন দেখে আনলক করার অবস্থা ও পরীক্ষার ফলাফল আমাদের সার্ভারে সংরক্ষিত হয়।</li>\n<li><b>বিজ্ঞাপন তথ্য:</b> Google AdMob বিজ্ঞাপন দেখানোর জন্য Advertising ID, IP থেকে আনুমানিক অবস্থান, অ্যাপ ব্যবহারের তথ্য ও ডিভাইস/ডায়াগনস্টিক তথ্য সংগ্রহ করতে পারে।</li>\n<li><b>নোটিফিকেশন তথ্য:</b> push notification পাঠানোর জন্য আপনার ডিভাইসের Firebase (FCM) টোকেন এবং আপনার কোর্স/বিভাগ/বর্ষ সংরক্ষিত হয়, যাতে শুধু আপনার কোর্সের নোটিশই পাঠানো যায়। গেস্ট অবস্থায় সব নোটিশ পাঠানো হতে পারে। অ্যাপ থেকে নোটিফিকেশন বন্ধ করা যায়।</li>\n<li><b>ভুল রিপোর্ট:</b> কোনো প্রশ্নে ভুল জানালে সেই প্রশ্ন, আপনার লেখা বিবরণ এবং (লগইন থাকলে) আপনার অ্যাকাউন্টের পরিচয় সংরক্ষিত হয়, যাতে ভুলটি যাচাই করে ঠিক করা যায়।</li>\n<li><b>ডিভাইস/ব্রাউজারে থাকা তথ্য:</b> অ্যাপে SharedPreferences এবং ওয়েবে localStorage-এ লগইন অবস্থা, পড়ার অগ্রগতি, বুকমার্ক ও ক্যাশ থাকে।</li>\n<li><b>কারিগরি তথ্য:</b> সার্ভার লগে IP ঠিকানা ও অনুরোধের সময় থাকতে পারে (Cloudflare)।</li>\n</ul>\n<p>সাপোর্ট চ্যাটে কোনো বই, সাজেশন, রুটিন বা নোটিশ এখনো না এলে, আপনি চাইলে আপনার ইমেইল দিতে পারেন — সেটি এলে আমরা সেই ইমেইলে খবর পাঠাই। এই ইমেইল শুধু ওই খবর পাঠানোর জন্যই ব্যবহার হয়, অন্য কারো কাছে দেওয়া হয় না।</p>\n<h2>তথ্য ব্যবহারের উদ্দেশ্য</h2>\n<p>অ্যাকাউন্ট চালানো, আপনার কোর্স অনুযায়ী কন্টেন্ট দেখানো, পরীক্ষার ফল সংরক্ষণ, পাসওয়ার্ড রিসেটের OTP পাঠানো, নোটিশ পাঠানো এবং বিজ্ঞাপনের মাধ্যমে ফ্রি সেবা চালিয়ে যাওয়া। আমরা আপনার ব্যক্তিগত তথ্য বিক্রি করি না।</p>\n<h2>তৃতীয় পক্ষের সেবা</h2>\n<ul>\n<li><b>Google AdMob:</b> বিজ্ঞাপন ও সম্মতি (consent) ব্যবস্থাপনা।</li>\n<li><b>Google Sign-In:</b> Google দিয়ে লগইনের জন্য।</li>\n<li><b>Brevo:</b> OTP/পাসওয়ার্ড রিসেট ইমেইল পাঠানোর জন্য (আপনার নাম ও ইমেইল ঠিকানা)।</li>\n<li><b>Firebase Cloud Messaging (Google):</b> অ্যাপ বন্ধ থাকলেও push notification পৌঁছে দেওয়ার জন্য ডিভাইস টোকেন ব্যবহৃত হয়।</li>\n<li><b>Cloudflare:</b> হোস্টিং, ডাটাবেস (D1) ও ফাইল সংরক্ষণ (R2)।</li>\n</ul>\n<h2>তথ্য সংরক্ষণ ও মুছে ফেলা</h2>\n<p>অ্যাকাউন্ট থাকা পর্যন্ত তথ্য রাখা হয়। আপনি যেকোনো সময় অ্যাপের প্রোফাইল থেকে অথবা <a href=\"/delete-account\">অ্যাকাউন্ট মোছার পেজ</a> থেকে অ্যাকাউন্ট ও সংশ্লিষ্ট তথ্য স্থায়ীভাবে মুছে ফেলতে পারেন।</p>\n<h2>শিশুদের গোপনীয়তা</h2>\n<p>এই অ্যাপ বিশ্ববিদ্যালয় পর্যায়ের শিক্ষার্থীদের জন্য; ১৩ বছরের কম বয়সীদের জন্য নয়।</p>\n<h2>যোগাযোগ</h2>\n<p>গোপনীয়তা সংক্রান্ত প্রশ্নে যোগাযোগ: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Privacy Policy</h1>\n<p class=\"muted\">Last updated: December 2026</p>\n<p>NU Study Hub is an independent app made to help students of the National University of Bangladesh with their studies. This policy explains what information we collect, why we collect it, and what your rights are.</p>\n<h2>Information we collect</h2>\n<ul>\n<li><b>Account information:</b> your name, email address, a secure hash of your password (we cannot see your actual password), and, if you log in with Google, your Google account ID.</li>\n<li><b>Study information:</b> your course, department, year, profile photo (if you upload one), and exam/model test results.</li>\n<li><b>Information kept on your device:</b> your reading progress and cache stay on your phone; your ad-unlock status and exam results are stored on our server.</li>\n<li><b>Advertising information:</b> Google AdMob may collect your Advertising ID, approximate location derived from your IP address, app-usage information, and device/diagnostic information in order to show ads.</li>\n<li><b>Notification information:</b> your device Firebase (FCM) token and your course/department/year are stored so push notifications can be sent only for your course. In guest mode all notices may be sent. Notifications can be turned off in the app.</li>\n<li><b>Error reports:</b> if you report a mistake in a question, that question, your description and (when logged in) your account identity are stored so the error can be checked and fixed.</li>\n<li><b>On-device/browser storage:</b> login state, reading progress, bookmarks and cache are kept in SharedPreferences in the app and localStorage on the web.</li>\n<li><b>Technical information:</b> server logs may contain your IP address and the time of requests (Cloudflare).</li>\n</ul>\n<p>If a book, suggestion, routine or notice you ask about in the support chat is not available yet, you may leave your email address so we can notify you when it arrives. That email is used only for that notification and is never shared.</p>\n<h2>How we use information</h2>\n<p>To run your account, show content for your course, save your exam results, send password-reset OTPs, send notices, and keep the service free through advertising. We do not sell your personal information.</p>\n<h2>Third-party services</h2>\n<ul>\n<li><b>Google AdMob:</b> advertising and consent management.</li>\n<li><b>Google Sign-In:</b> for logging in with Google.</li>\n<li><b>Brevo:</b> for sending OTP/password-reset emails (your name and email address).</li>\n<li><b>Firebase Cloud Messaging (Google):</b> device tokens are used to deliver push notifications even when the app is closed.</li>\n<li><b>Cloudflare:</b> hosting, database (D1), and file storage (R2).</li>\n</ul>\n<h2>Data retention and deletion</h2>\n<p>Your information is kept for as long as your account exists. You can permanently delete your account and its associated information at any time from your profile in the app or from the <a href=\"/delete-account\">account deletion page</a>.</p>\n<h2>Children's privacy</h2>\n<p>This app is for university-level students; it is not intended for children under 13.</p>\n<h2>Contact</h2>\n<p>For privacy-related questions, contact: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
   "/terms": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>শর্তাবলি — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>শর্তাবলি (Terms of Service)</h1>\n<p class=\"muted\">সর্বশেষ হালনাগাদ: ডিসেম্বর ২০২৬ · Last updated: December 2026</p>\n<h2>সেবা সম্পর্কে</h2>\n<p>NU Study Hub বই, সাজেশন, প্রশ্নব্যাংক, মডেল টেস্ট ও নোটিশসহ পড়াশোনার উপকরণ দেয়। সব পাঠ্য উপকরণ টেক্সট আকারে দেওয়া হয়; কোনো ফাইল ডাউনলোডের সুবিধা নেই। এটি জাতীয় বিশ্ববিদ্যালয়ের অফিসিয়াল অ্যাপ নয়; অফিসিয়াল তথ্যের জন্য বিশ্ববিদ্যালয়ের ওয়েবসাইট দেখুন।</p>\n<h2>অ্যাকাউন্ট</h2>\n<p>সঠিক তথ্য দিয়ে অ্যাকাউন্ট খুলুন এবং পাসওয়ার্ড গোপন রাখুন। আপনার অ্যাকাউন্টের কার্যকলাপের দায় আপনার।</p>\n<h2>কন্টেন্ট ও কপিরাইট</h2>\n<p>অ্যাপের কন্টেন্ট শুধু ব্যক্তিগত পড়াশোনার জন্য। অনুমতি ছাড়া কন্টেন্ট কপি, বিক্রি বা পুনঃপ্রকাশ করা যাবে না। কোনো কন্টেন্টে কপিরাইট আপত্তি থাকলে আমাদের জানান, যাচাই করে সরিয়ে দেওয়া হবে।</p>\n<h2>বিজ্ঞাপন ও আনলক</h2>\n<p>কিছু কন্টেন্ট বিজ্ঞাপন দেখে নির্দিষ্ট সময়ের জন্য আনলক করা যায়। বিজ্ঞাপন Google AdMob-এর মাধ্যমে আসে।</p>\n<h2>দায় সীমাবদ্ধতা</h2>\n<p>সাজেশন/প্রশ্ন কমন পড়া বা পরীক্ষার ফলাফলের কোনো নিশ্চয়তা দেওয়া হয় না। তথ্যের নির্ভুলতার জন্য আমরা চেষ্টা করি, তবে ভুল থাকতে পারে; অফিসিয়াল সিলেবাস/নোটিশের সঙ্গে মিলিয়ে নিন।</p>\n<h2>নিষিদ্ধ আচরণ</h2>\n<p>সিস্টেমে অননুমোদিত প্রবেশের চেষ্টা, অন্যের অ্যাকাউন্ট ব্যবহার, স্প্যাম বা সেবা ব্যাহত করা নিষেধ। এসব ক্ষেত্রে অ্যাকাউন্ট বন্ধ করা হতে পারে।</p>\n<h2>পরিবর্তন</h2>\n<p>শর্তাবলি বদলালে এই পেজে হালনাগাদ করা হবে। যোগাযোগ: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Terms of Service</h1>\n<p class=\"muted\">Last updated: December 2026</p>\n<h2>About the service</h2>\n<p>NU Study Hub provides study materials including books, suggestions, question banks, model tests, and notices. All reading material is provided as text; there is no file-download facility. This is not an official app of the National University; for official information, please see the university's website.</p>\n<h2>Account</h2>\n<p>Create your account with correct information and keep your password secret. You are responsible for activity on your account.</p>\n<h2>Content and copyright</h2>\n<p>The app's content is for personal study only. Content may not be copied, sold, or republished without permission. If you have a copyright complaint about any content, let us know and it will be removed after verification.</p>\n<h2>Ads and unlocking</h2>\n<p>Some content can be unlocked for a limited time by watching an ad. Ads are served through Google AdMob.</p>\n<h2>Limitation of liability</h2>\n<p>No guarantee is given that suggested questions will appear in exams or about exam results. We try to keep information accurate, but errors may exist; please check against the official syllabus and notices.</p>\n<h2>Prohibited behaviour</h2>\n<p>Attempting unauthorised access to the system, using someone else's account, spamming, or disrupting the service is prohibited. Accounts may be closed in such cases.</p>\n<h2>Changes</h2>\n<p>If the terms change, this page will be updated. Contact: <b>nustudyhub360@gmail.com</b></p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
   "/delete-account": "<!DOCTYPE html>\n<html lang=\"bn\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>অ্যাকাউন্ট মুছুন — NU Study Hub</title>\n<style>body{font-family:'Noto Sans Bengali','Inter','Hind Siliguri',system-ui,sans-serif;background:#F5F2EA;color:#1E242C;margin:0;padding:24px 16px;line-height:1.75}\nmain{max-width:760px;margin:0 auto;background:#fff;border:1px solid #E6E0D3;border-radius:18px;padding:28px 24px}\nh1{font-size:26px;margin:0 0 4px;color:#1A3A31}h2{font-size:18px;margin:22px 0 6px;color:#1A3A31}\np,li{font-size:15px}.muted{color:#5A6470;font-size:13px}.en{color:#3d4652}\na{color:#B34A26}button{background:#B3261E;color:#fff;border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;cursor:pointer}\nbutton:disabled{opacity:.45;cursor:not-allowed}label{display:flex;gap:8px;align-items:flex-start;margin:14px 0}\n.notice{background:#FBF2DB;border:1px solid #EAD9A8;border-radius:12px;padding:12px 14px}</style>\n</head>\n<body>\n<main>\n<p class=\"muted\"><a href=\"#bn\">বাংলা</a> | <a href=\"#en\">English</a></p>\n<section id=\"bn\" lang=\"bn\">\n<h1>অ্যাকাউন্ট মুছে ফেলুন (Delete Account)</h1>\n<p>অ্যাকাউন্ট মুছলে আপনার প্রোফাইল, ইমেইল, প্রোফাইল ছবি ও পরীক্ষার ফলাফল সার্ভার থেকে <b>স্থায়ীভাবে</b> মুছে যাবে। এটি ফেরত আনা যাবে না।</p>\n<h2>কীভাবে মুছবেন</h2>\n<ol>\n<li><b>অ্যাপ থেকে:</b> প্রোফাইল ট্যাব → নিচে \"অ্যাকাউন্ট মুছে ফেলুন\"।</li>\n<li><b>ওয়েব থেকে:</b> আগে <a href=\"/\">মূল সাইটে</a> লগইন করুন, তারপর এই পেজে ফিরে এসে নিচের বোতাম চাপুন।</li>\n<li>লগইন করতে না পারলে সাপোর্ট ইমেইলে অনুরোধ পাঠান: <b>nustudyhub360@gmail.com</b></li>\n</ol>\n<div class=\"notice\" id=\"deleteBox\">\n<p id=\"deleteStatus\">লগইন অবস্থা যাচাই হচ্ছে…</p>\n<label><input type=\"checkbox\" id=\"deleteConfirm\" /> আমি বুঝেছি, আমার অ্যাকাউন্ট ও সব তথ্য স্থায়ীভাবে মুছে যাবে।</label>\n<button id=\"deleteBtn\" disabled>আমার অ্যাকাউন্ট স্থায়ীভাবে মুছুন</button>\n</div>\n<script>\n(function () {\n  var statusEl = document.getElementById(\"deleteStatus\");\n  var btn = document.getElementById(\"deleteBtn\");\n  var confirmBox = document.getElementById(\"deleteConfirm\");\n  var session = null;\n  try { session = JSON.parse(localStorage.getItem(\"nu_web_session\") || \"null\"); } catch (e) { session = null; }\n  if (!session || session.isGuest || !session.token) {\n    statusEl.textContent = \"আপনি এই ব্রাউজারে লগইন করা নেই। আগে মূল সাইটে লগইন করে এই পেজে ফিরে আসুন।\";\n    confirmBox.disabled = true;\n    return;\n  }\n  statusEl.textContent = \"লগইন করা অ্যাকাউন্ট: \" + (session.email || session.fullName || \"\");\n  confirmBox.addEventListener(\"change\", function () { btn.disabled = !confirmBox.checked; });\n  btn.addEventListener(\"click\", function () {\n    btn.disabled = true;\n    statusEl.textContent = \"মুছে ফেলা হচ্ছে…\";\n    fetch(\"/api/auth/account\", {\n      method: \"DELETE\",\n      headers: { \"Content-Type\": \"application/json\", \"Authorization\": \"Bearer \" + session.token },\n      body: JSON.stringify({ confirm: \"DELETE\" })\n    }).then(function (res) {\n      if (!res.ok) { throw new Error(\"delete failed\"); }\n      localStorage.removeItem(\"nu_web_session\");\n      statusEl.textContent = \"আপনার অ্যাকাউন্ট ও তথ্য মুছে ফেলা হয়েছে। ধন্যবাদ।\";\n      confirmBox.disabled = true;\n    }).catch(function () {\n      statusEl.textContent = \"মুছতে সমস্যা হয়েছে। আবার লগইন করে চেষ্টা করুন অথবা সাপোর্টে যোগাযোগ করুন।\";\n      btn.disabled = !confirmBox.checked;\n    });\n  });\n})();\n</script>\n</section>\n<hr />\n<section id=\"en\" lang=\"en\">\n<h1>Delete your account</h1>\n<p>Deleting your account permanently removes your profile, email, profile photo, and exam results from our server. This cannot be undone.</p>\n<h2>How to delete</h2>\n<ol>\n<li><b>From the app:</b> Profile tab → \"Delete account\" at the bottom.</li>\n<li><b>From the web:</b> first log in on the <a href=\"/\">main site</a>, then return to this page and use the form in the Bengali section above: tick the confirmation checkbox and press the red delete button.</li>\n<li>If you cannot log in, send a deletion request to our support email: <b>nustudyhub360@gmail.com</b></li>\n</ol>\n<p>Once deletion is complete you will be logged out on this browser, and your account and its associated information cannot be recovered.</p>\n</section>\n<hr />\n<p class=\"muted\"><a href=\"/\">NU Study Hub</a> · <a href=\"/privacy\">গোপনীয়তা নীতি (Privacy Policy)</a> · <a href=\"/terms\">শর্তাবলি (Terms)</a> · <a href=\"/delete-account\">অ্যাকাউন্ট মুছুন (Delete Account)</a></p>\n<p class=\"muted\">NU Study Hub জাতীয় বিশ্ববিদ্যালয়ের (National University, Bangladesh) অফিসিয়াল অ্যাপ নয় এবং বিশ্ববিদ্যালয়ের সঙ্গে এর কোনো প্রাতিষ্ঠানিক সম্পর্ক নেই। NU Study Hub is not an official app of the National University of Bangladesh and has no institutional affiliation with the university.</p>\n</main>\n</body>\n</html>\n",
 };
