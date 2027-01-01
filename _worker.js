@@ -6019,6 +6019,52 @@ async function handleApi(request, env, ctx) {
       return json({ ok: true, id, subjectId, status, accessType, warning: subjectWarning || undefined });
     }
 
+    // Bulk update of EXISTING ক (partA) QA pages only, by exact page id
+    // (…_partA). Update-only: never inserts, so no duplicate page can be
+    // created; unknown ids are reported back in `missing`. খ/গ pages are
+    // untouched (section_part guard). Idempotent: re-sending the same
+    // payload writes the same qa_json again. Auth: X-Admin-Key (above).
+    if (request.method === "POST" && path === "admin/qa-pages/bulk") {
+      const body = await readJson(request);
+      const pages = Array.isArray(body) ? body : body.pages;
+      if (!Array.isArray(pages) || !pages.length || pages.length > 200) {
+        return json({ error: "pages তালিকা দিন (একবারে সর্বোচ্চ ২০০টি page)" }, 400);
+      }
+      const stmts = [];
+      const ids = [];
+      let answerCount = 0;
+      for (const page of pages) {
+        const pageId = String(page?.page_id || page?.pageId || page?.id || "").trim();
+        const qa = page?.qa || page?.qaItems;
+        if (!pageId.endsWith("_partA") || !Array.isArray(qa) || !qa.length || qa.length > 500) {
+          return json({ error: "প্রতিটি page-এ _partA page_id ও qa তালিকা লাগবে: " + pageId }, 400);
+        }
+        for (const item of qa) {
+          if (!item || typeof item !== "object" || !String(item.question || "").trim()) {
+            return json({ error: "প্রতিটি প্রশ্নোত্তরে প্রশ্ন লিখতে হবে: " + pageId }, 400);
+          }
+          if (String(item.question).length > 4000 || String(item.answer || "").length > 40000) {
+            return json({ error: "প্রশ্ন/উত্তর অনেক বড় হয়ে গেছে: " + pageId }, 400);
+          }
+          if (String(item.answer || "").trim()) answerCount++;
+        }
+        ids.push(pageId);
+        stmts.push(
+          env.DB.prepare(
+            "UPDATE material_qa_pages SET qa_json = ? WHERE id = ? AND section_part = 'partA'"
+          ).bind(JSON.stringify(qa), pageId)
+        );
+      }
+      const results = await env.DB.batch(stmts);
+      const missing = [];
+      let updated = 0;
+      results.forEach((r, i) => {
+        if (Number(r?.meta?.changes || 0) > 0) updated++;
+        else missing.push(ids[i]);
+      });
+      return json({ ok: true, received: pages.length, updated, missing, answers: answerCount });
+    }
+
     if (request.method === "POST" && path === "admin/chapters") {
       const body = (await readJson(request));
       const materialId = String(body.materialId || "").trim();
