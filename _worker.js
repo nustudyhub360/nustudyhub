@@ -1260,6 +1260,8 @@ const V3_SETTING_DEFAULTS = {
   home_banner_image: "",
   home_banner_link: "",
   home_banner_enabled: "1",
+  // Md. 2027-01-01: admin homepage type-card order (JSON category ids).
+  home_card_order: "[]",
   // Internal bookkeeping (not exposed in admin settings UI):
   nu_notice_last_fetch_at: "",
   nu_notice_fetch_fail_alert_at: "",
@@ -1478,6 +1480,17 @@ function validBannerLinkUrl(value) {
     return parsed.protocol === "https:" ? u : "";
   } catch { return ""; }
 }
+const HOME_CARD_IDS = ["book", "past_question", "suggestion",
+  "super_suggestion", "incourse", "model_test"];
+function homeCardOrderView(settings) {
+  let raw = [];
+  try { raw = JSON.parse(settings?.home_card_order || "[]"); } catch { raw = []; }
+  const order = (Array.isArray(raw) ? raw : [])
+    .map((v) => String(v || "").trim())
+    .filter((v, i, arr) => HOME_CARD_IDS.includes(v) && arr.indexOf(v) === i);
+  for (const id of HOME_CARD_IDS) if (!order.includes(id)) order.push(id);
+  return order;
+}
 function homeBannerView(settings) {
   return {
     imageUrl: validBannerImageUrl(settings?.home_banner_image),
@@ -1514,6 +1527,7 @@ async function publicAppConfig(env) {
     playStoreUrl: validPlayStoreUrl(settings.play_store_url),
     rewardedAdCount: rewardedAdCount(settings),
     homeBanner: homeBannerView(settings),
+    homeCardOrder: homeCardOrderView(settings),
   };
 }
 
@@ -1544,6 +1558,7 @@ function adminSettingsView(settings) {
     homeBannerImage: homeBannerView(settings).imageUrl,
     homeBannerLink: homeBannerView(settings).linkUrl,
     homeBannerEnabled: homeBannerView(settings).enabled,
+    homeCardOrder: homeCardOrderView(settings),
   };
 }
 
@@ -3014,7 +3029,18 @@ async function handleV3AdminRoutes(request, env, path, url) {
     if (bannerEnabledRaw !== undefined) {
       updates.home_banner_enabled = parseBoolValue(bannerEnabledRaw) ? "1" : "0";
     }
+    // Md. 2027-01-01: admin reorders homepage type cards.
+    if ("homeCardOrder" in body || "home_card_order" in body) {
+      const rawOrder = body.homeCardOrder ?? body.home_card_order;
+      const list = (Array.isArray(rawOrder) ? rawOrder
+        : String(rawOrder || "").split(/[\s,]+/))
+        .map((v) => String(v || "").trim())
+        .filter((v, i, arr) => HOME_CARD_IDS.includes(v) && arr.indexOf(v) === i);
+      for (const id of HOME_CARD_IDS) if (!list.includes(id)) list.push(id);
+      updates.home_card_order = JSON.stringify(list);
+    }
     await setSettings(env, updates);
+    await bumpBootstrapVersion(env).catch(() => {});
     // Keep ad_settings (the unlock source of truth) in sync.
     if (unlockHours !== null) {
       try {
@@ -3736,6 +3762,11 @@ const ADMIN_V3_SCRIPT = `(function () {
           '<div id="v3BannerPreviewBox" style="border:1px dashed var(--border);border-radius:14px;padding:8px;text-align:center;color:var(--muted);font-size:12.5px;">ছবি বসালে এখানে দেখা যাবে</div></div>' +
         '<div style="font-size:12px;color:var(--muted);line-height:1.55;">ছবি আপলোডের পর নিচের “সব সেটিংস সেভ করুন” চাপ দিলে ব্যানার চালু হবে।</div>' +
       "</div>" +
+      '<div class="card">' +
+        '<div style="font-weight:800;font-size:15.5px;">🔀 হোমপেজ কার্ডের ক্রম</div>' +
+        '<div style="font-size:12px;color:var(--muted);line-height:1.55;">অ্যাপের হোমপেজে বই, প্রশ্নব্যাংক, সাজেশন ইত্যাদি কার্ড কোনটার পর কোনটা দেখাবে, ↑ ↓ চাপ দিয়ে সাজান। তারপর নিচের “সব সেটিংস সেভ করুন” চাপ দিন — অ্যাপে সাথে সাথে বদলে যাবে।</div>' +
+        '<div id="v3CardOrderList" style="display:grid;gap:8px;"></div>' +
+      "</div>" +
       '<button class="btn-coral" onclick="v3SaveSettings()">সব সেটিংস সেভ করুন</button>' +
       '<div id="v3SettingsStatus" class="status"></div>';
     main.appendChild(settings);
@@ -4234,6 +4265,26 @@ const ADMIN_V3_SCRIPT = `(function () {
   };
 
   // ---------- Settings ----------
+  var v3CardOrder = ["book", "past_question", "suggestion", "super_suggestion", "incourse", "model_test"];
+  var v3CardLabels = { book: "বই", past_question: "প্রশ্নব্যাংক", suggestion: "সাজেশন", super_suggestion: "সুপার সাজেশন", incourse: "ইনকোর্স", model_test: "মডেল টেস্ট" };
+  window.v3RenderCardOrder = function () {
+    var box = v3El("v3CardOrderList");
+    if (!box) return;
+    box.innerHTML = v3CardOrder.map(function (id, i) {
+      return '<div style="display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:12px;padding:8px 12px;">' +
+        '<span style="font-weight:800;color:var(--muted);">' + (i + 1) + '.</span>' +
+        '<span style="flex:1;font-weight:700;">' + esc(v3CardLabels[id] || id) + '</span>' +
+        '<button class="btn-outline" type="button" onclick="v3MoveCard(' + i + ',-1)" ' + (i === 0 ? "disabled" : "") + '>↑ উপরে</button>' +
+        '<button class="btn-outline" type="button" onclick="v3MoveCard(' + i + ',1)" ' + (i === v3CardOrder.length - 1 ? "disabled" : "") + '>↓ নিচে</button>' +
+      '</div>';
+    }).join("");
+  };
+  window.v3MoveCard = function (i, dir) {
+    var j = i + dir;
+    if (j < 0 || j >= v3CardOrder.length) return;
+    var t = v3CardOrder[i]; v3CardOrder[i] = v3CardOrder[j]; v3CardOrder[j] = t;
+    v3RenderCardOrder();
+  };
   window.v3LoadSettings = async function () {
     try {
       var data = await v3Api("/api/admin/settings");
@@ -4254,6 +4305,8 @@ const ADMIN_V3_SCRIPT = `(function () {
       if (v3El("v3BannerImage")) v3El("v3BannerImage").value = hb.imageUrl || s.homeBannerImage || "";
       if (v3El("v3BannerLink")) v3El("v3BannerLink").value = hb.linkUrl || s.homeBannerLink || "";
       v3BannerPreview();
+      if (Array.isArray(s.homeCardOrder) && s.homeCardOrder.length) v3CardOrder = s.homeCardOrder.slice();
+      v3RenderCardOrder();
     } catch (err) { v3Status("v3SettingsStatus", "⚠️ " + err.message, true); }
   };
   window.v3SaveSettings = async function () {
@@ -4275,7 +4328,8 @@ const ADMIN_V3_SCRIPT = `(function () {
             imageUrl: v3El("v3BannerImage") ? v3El("v3BannerImage").value.trim() : "",
             linkUrl: v3El("v3BannerLink") ? v3El("v3BannerLink").value.trim() : "",
             enabled: v3El("v3BannerEnabled") ? v3El("v3BannerEnabled").checked : true
-          }
+          },
+          homeCardOrder: v3CardOrder.slice()
         }
       });
       v3Status("v3SettingsStatus", "✅ সব সেটিংস সেভ হয়েছে।");
@@ -4819,6 +4873,7 @@ async function handleApi(request, env, ctx) {
       config: appConfig,
       homeBanner: appConfig?.homeBanner ||
         { imageUrl: "", linkUrl: "", enabled: true },
+      homeCardOrder: appConfig?.homeCardOrder || HOME_CARD_IDS,
       version: bootstrapVersion,
       generatedAt: new Date().toISOString(),
     };
