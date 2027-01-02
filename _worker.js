@@ -2231,11 +2231,11 @@ function isStudentNotice(rawTitle, rawUrl, nowMs) {
 async function cleanupJunkNoticeDrafts(env) {
   await ensureV3Schema(env);
   const rows = await env.DB.prepare(
-    "SELECT id, title, source_url, dedupe_key FROM nu_notices WHERE status = 'draft' AND source = 'auto' LIMIT 1000"
+    "SELECT id, title, source_url, dedupe_key, source FROM nu_notices WHERE status = 'draft' LIMIT 1000"
   ).all();
   const keptRows = [], junkIds = [];
   for (const row of rows.results || []) {
-    if (isStudentNotice(row.title, row.source_url)) keptRows.push(row);
+    if (row.source !== 'auto' || isStudentNotice(row.title, row.source_url)) keptRows.push(row);
     else junkIds.push(row.id);
   }
   for (const row of keptRows) {
