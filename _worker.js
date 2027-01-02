@@ -1837,7 +1837,7 @@ function classifyNotice(rawTitle) {
     .replace(/\u09dd/g, "\u09a2\u09bc");
   const lower = title.toLowerCase();
   let courseId = null;
-  if (/প্রিলিমিনারি|preliminary/.test(lower)) courseId = "prelim_masters";
+  if (/প্রিলিমিনার[িী]|preliminary/.test(lower)) courseId = "prelim_masters";
   else if (/মাস্টার্স|master'?s|\bmasters\b/.test(lower)) courseId = "masters";
   // "অনার্স প্রফেশনাল" must be recognised BEFORE plain honours.
   else if (/অনার্স\s*\(?প্রফেশনাল|honours\s*professional|professional\s*honours|honors\s*professional/.test(lower)) courseId = "honours_pro";
@@ -1849,29 +1849,29 @@ function classifyNotice(rawTitle) {
   else if (/বিএসএস|\bbss\b/.test(lower)) courseId = "bss";
   else if (/বি\.?\s*এড|b\.?\s*ed\b/.test(lower)) courseId = "bed";
   else if (/এলএলবি|\bllb\b/.test(lower)) courseId = "llb";
-  else if (/স্নাতক\s*\(?সম্মান|সম্মান\s*শ্রেণি/.test(lower)) courseId = "honours";
+  else if (/স্নাতক\s*\(?সম্মান|সম্মান\s*শ্রেণি|আন্ডারগ্র/.test(lower)) courseId = "honours";
   else if (/ডিগ্রি|ডিগ্রী|degree|পাস\s*কোর্স|pass\s*course|স্নাতক\s*\(?পাস/.test(lower)) courseId = "degree";
   else if (/বিএ(?![\u0980-\u09FF])|\bba\b/.test(lower)) courseId = "ba";
 
   let yearNumber = null;
   // Note: JS \b is ASCII-only, so Bengali suffixes (১ম/২য়/৩য়/৪র্থ) are
   // matched literally after bnToEnDigits turned them into 1ম/2য়/3য়/4র্থ.
-  if (/1ম|প্রথম\s*বর্ষ|\b1st\b|first\s*year/.test(lower)) yearNumber = 1;
-  else if (/2য়|দ্বিতীয়\s*বর্ষ|\b2nd\b|second\s*year/.test(lower)) yearNumber = 2;
-  else if (/3য়|তৃতীয়\s*বর্ষ|\b3rd\b|third\s*year/.test(lower)) yearNumber = 3;
-  else if (/4র্থ|চতুর্থ\s*বর্ষ|\b4th\b|fourth\s*year/.test(lower)) yearNumber = 4;
-  else if (/শেষপর্ব|শেষ\s*বর্ষ|final\s*year/.test(lower)) {
+  // Year only when the ordinal belongs to বর্ষ (২য় রিলিজ স্লিপ is not 2nd year).
+  if (/1ম\s*বর্ষ|প্রথম\s*বর্ষ|\b1st\s+year\b|first\s*year/.test(lower)) yearNumber = 1;
+  else if (/2য়\s*বর্ষ|দ্বিতীয়\s*বর্ষ|\b2nd\s+year\b|second\s*year/.test(lower)) yearNumber = 2;
+  else if (/3য়\s*বর্ষ|তৃতীয়\s*বর্ষ|\b3rd\s+year\b|third\s*year/.test(lower)) yearNumber = 3;
+  else if (/4র্থ\s*বর্ষ|চতুর্থ\s*বর্ষ|\b4th\s+year\b|fourth\s*year/.test(lower)) yearNumber = 4;
+  else if (/শেষ\s*পর্ব|শেষ\s*বর্ষ|final\s*year/.test(lower)) {
     if (courseId === "masters" || courseId === "prelim_masters") yearNumber = 1;
     else if (courseId === "honours" || courseId === "honours_pro") yearNumber = 4;
     else if (courseId && DEGREE_FAMILY.includes(String(courseId).split(",")[0])) yearNumber = 3;
   }
 
   let category = "general";
-  if (/ফলাফল|রেজাল্ট|\bresult\b/.test(lower)) category = "result";
-  else if (/রুটিন|সময়সূচি|সময়সূচি|স্থগিত|\broutine\b|\bschedule\b|postponed/.test(lower)) category = "routine";
-  else if (/ফরম|ফর্ম|form\s*fill|ফরম\s*পূরণ/.test(lower)) category = "form";
-  else if (/ভর্তি|\badmission\b/.test(lower)) category = "admission";
-
+  if (/ভর্তি|মেধা\s*তালিকা|রিলিজ\s*স্লিপ|\badmission\b/.test(lower)) category = "admission";
+  else if (/ফলাফল|ফল\s*প্রকাশ|রেজাল্ট|\bresult\b/.test(lower)) category = "result";
+  else if (/রুটিন|সময়সূচি|সময়সূচি|স্থগিত|পরীক্ষার\s*তারিখ|ইনকোর্স\s*পরীক্ষা|\broutine\b|\bschedule\b|postponed/.test(lower)) category = "routine";
+  else if (/ফরম\s*(পূরণ|পূরন|ফিলাপ)|ফর্ম\s*(পূরণ|পূরন|ফিলাপ)|form\s*fill/.test(lower)) category = "form";
   let departmentId = null;
   for (const [id, pattern] of DEPARTMENT_NAME_PATTERNS) {
     if (pattern.test(title)) { departmentId = id; break; }
@@ -1934,6 +1934,123 @@ function cleanNoticeTitle(raw) {
     .trim();
 }
 
+
+// Md. 2027-01-02: ONLY student-needed notices become drafts, for
+// Degree/Honours/Master's/Preliminary: admission start/end (incl. merit
+// list / release slip), incourse exam notice, form fill-up start/end,
+// exam routine/date, result notice. Teacher notices, menu/page titles
+// (Recent News / Notice, Examination Notice, Admission Service,
+// Controller of Examination Office), press releases, centre lists,
+// office orders and old archive notices never become drafts.
+const STUDENT_NOTICE_EXCLUDE = [
+  "শিক্ষক", "টিচার", "teacher", "কর্মকর্তা", "অফিস আদেশ", "শোক",
+  "টেন্ডার", "tender", "দরপত্র", "নিয়োগ", "নিয়োগ", "সাংস্কৃতিক",
+  "প্রতিযোগিতা", "কেন্দ্র তালিকা", "সাদা উত্তরপত্র", "বিল এন্ট্রি",
+  "পদোন্নতি", "প্রফেশনাল", "professional", "এমফিল", "পিএইচডি",
+  "পিজিডি", "বি.এড", "বিএড", "এলএলবি", "llb", "সেমিস্টার", "semester",
+  "অসদুপায়", "অসদুপায়", "শাস্তি", "সমাবর্তন", "convocation",
+  "পরিদর্শন", "inspection", "noc", "passport", "career", "training",
+  "প্রশিক্ষণ", "ছুটি", "পরিষ্কার", "ডেঙ্গু", "বহিষ্কার", "শ্রদ্ধা",
+  "সমাধি", "ভিসি", "উপাচার্য", "data entry", "blank", "তথ্য প্রেরণ",
+  "পত্রকোড এন্ট্রি", "স্পেশাল এডুকেশন", "ফিজিক্যাল এডুকেশন",
+  "ক্রিমিনোলজি", "গণমাধ্যম", "থিয়েটার", "থিয়েটার", "cse", "ece",
+  "amt", "kmt", "fdt", "thm", "aviation", "সমন্বিত", "স্কিল-বেইজড",
+  "অন-ক্যাম্পাস", "সোনালী সেবা", "দ্বৈত ভর্তি", "সিলেবাস",
+  "কলেজ কর্তৃপক্ষ", "অধ্যক্ষ", "principal", "invigilator", "ইনভিজিলেটর",
+  "রেজিস্ট্রেশন কার্ড",
+];
+const STUDENT_NOTICE_COURSES = [
+  "অনার্স", "স্নাতক (সম্মান", "স্নাতক(সম্মান", "সম্মান) শ্রেণি",
+  "সম্মান শ্রেণি", "ডিগ্রি", "ডিগ্রী", "স্নাতক (পাস", "স্নাতক(পাস",
+  "পাস) প্রোগ্রাম", "পাস প্রোগ্রাম", "মাস্টার্স", "প্রিলিমিনারি",
+  "প্রিলিমিনারী", "আন্ডারগ্র্যাজুয়েট", "আন্ডারগ্রাজুয়েট",
+];
+const STUDENT_NOTICE_TOPICS = [
+  "ভর্তি", "মেধা তালিকা", "রিলিজ স্লিপ",
+  "ইনকোর্স পরীক্ষা",
+  "ফরম পূরণ", "ফরম পূরন", "ফর্ম পূরণ", "ফর্ম পূরন", "ফরম ফিলাপ",
+  "রুটিন", "সময়সূচি", "সময়সূচি", "পরীক্ষার তারিখ", "পরীক্ষা স্থগিত",
+  "ফলাফল", "ফল প্রকাশ",
+];
+function noticePubDateMs(url) {
+  const s = String(url || "");
+  let m = s.match(/pub_date_(\d{2})(\d{2})(\d{4})/i);
+  let d, mo, y;
+  if (m) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+  else {
+    m = s.match(/(\d{2})[-_.](\d{2})[-_.](\d{4}|\d{2})(?:[^\d]|$)/);
+    if (!m) return null;
+    d = +m[1]; mo = +m[2]; y = +m[3]; if (y < 100) y += 2000;
+  }
+  const ms = Date.UTC(y, mo - 1, d);
+  const dt = new Date(ms);
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+  return ms;
+}
+function isStudentNotice(rawTitle, rawUrl, nowMs) {
+  const title = String(rawTitle || "").trim();
+  if (title.length < 25) return false;
+  let bn = 0;
+  for (const ch of title) if (ch >= "\u0980" && ch <= "\u09ff") bn++;
+  if (bn < 15) return false;
+  let pathname = "";
+  try { pathname = new URL(String(rawUrl || "")).pathname.toLowerCase(); } catch { return false; }
+  // Real NU notices are uploaded PDFs; menu/page links (.php) never qualify.
+  if (!pathname.includes("/uploads/")) return false;
+  // Recent only: homepage also links years-old archive notices.
+  const pub = noticePubDateMs(rawUrl);
+  if (pub === null) return false;
+  const now = Number(nowMs) || Date.now();
+  if (pub < now - 120 * 24 * 60 * 60_000 || pub > now + 7 * 24 * 60 * 60_000) return false;
+  const lower = bnToEnDigits(title)
+    .replace(/\u09df/g, "\u09af\u09bc")
+    .replace(/\u09dc/g, "\u09a1\u09bc")
+    .replace(/\u09dd/g, "\u09a2\u09bc")
+    .toLowerCase();
+  // Marks-entry is college/teacher work unless it is also form fill-up.
+  if (/নম্বর/.test(lower) && /এন্ট্রি/.test(lower) && !/ফরম|ফর্ম/.test(lower)) return false;
+  const isAdmissionResult = /ভর্তি/.test(lower) && /ফল|মেধা/.test(lower);
+  if (/সংবাদ\s*বিজ্ঞপ্তি/.test(lower) && !isAdmissionResult) return false;
+  if (STUDENT_NOTICE_EXCLUDE.some((k) => lower.includes(k))) return false;
+  if (!STUDENT_NOTICE_TOPICS.some((k) => lower.includes(k)) &&
+      !/পরীক্ষা[^।]*বিজ্ঞপ্তি/.test(lower)) return false;
+  const strongTopic = /ফরম\s*(পূরণ|পূরন|ফিলাপ)|ফর্ম\s*(পূরণ|পূরন|ফিলাপ)|ফলাফল\s*প্রকাশ|ফল\s*প্রকাশ|রুটিন|ভর্তি\s*বিজ্ঞপ্তি|মেধা\s*তালিকা|ইনকোর্স\s*পরীক্ষা/.test(lower);
+  if (!STUDENT_NOTICE_COURSES.some((k) => lower.includes(k)) && !strongTopic) return false;
+  return true;
+}
+// Delete auto drafts that are not student notices (junk cleanup), and
+// refresh classification of the genuine ones kept. Manual drafts untouched.
+async function cleanupJunkNoticeDrafts(env) {
+  await ensureV3Schema(env);
+  const rows = await env.DB.prepare(
+    "SELECT id, title, source_url, dedupe_key FROM nu_notices WHERE status = 'draft' AND source = 'auto' LIMIT 1000"
+  ).all();
+  let kept = 0, deleted = 0;
+  const keptTitles = [];
+  for (const row of rows.results || []) {
+    if (isStudentNotice(row.title, row.source_url)) {
+      kept++;
+      keptTitles.push(row.title);
+      const cls = classifyNotice(row.title);
+      await env.DB.prepare(
+        `UPDATE nu_notices SET category = ?, course_id = ?, department_id = ?,
+           year_number = ?, audience_label = 'student' WHERE id = ?`
+      ).bind(cls.category, cls.courseId, cls.departmentId, cls.yearNumber, row.id)
+        .run().catch(() => {});
+    } else {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO declined_items (dedupe_key, kind)
+         SELECT dedupe_key, 'nu_notice' FROM nu_notices
+         WHERE id = ? AND dedupe_key IS NOT NULL AND dedupe_key NOT LIKE 'manual:%'`
+      ).bind(row.id).run().catch(() => {});
+      const res = await env.DB.prepare("DELETE FROM nu_notices WHERE id = ?")
+        .bind(row.id).run();
+      if (res.meta?.changes) deleted++;
+    }
+  }
+  return { ok: true, kept, deleted, keptTitles };
+}
+
 // Extract notice-like anchors from an HTML page. Pure function (testable).
 // Tightened (V7): the keyword must be in the TITLE (a URL containing
 // "notice" no longer drags in navigation links), the link must stay on
@@ -1959,9 +2076,7 @@ function parseNoticeAnchors(html, baseUrl) {
     const titleLower = title.toLowerCase();
     if (NOTICE_EXCLUDE_KEYWORDS.some((k) => titleLower.includes(k))) continue;
     if (NOTICE_NAV_TITLES.some((k) => titleLower === k || titleLower.startsWith(k + " "))) continue;
-    const bnHit = NOTICE_KEYWORDS.some((k) => /[^\x00-\x7F]/.test(k) && titleLower.includes(k));
-    const enHit = /\b(notice|routine|result|exam|admission|schedule|circular|postponed|merit|seat|admit|viva|certificate|form fill)\b/i.test(title);
-    if (!bnHit && !enHit) continue;
+    if (!isStudentNotice(title, absolute.toString())) continue;
     const url = absolute.toString();
     const key = url + "\n" + title;
     const normTitle = normalizeTitle(bnToEnDigits(title));
@@ -3144,6 +3259,10 @@ async function handleV3AdminRoutes(request, env, path, url) {
       ? await stmt.bind(status, limit, offset).all()
       : await stmt.bind(limit, offset).all();
     return json({ ok: true, notices: (rows.results || []).map(adminNoticeView) });
+  }
+
+  if (path === "admin/nu-notices/cleanup-junk" && request.method === "POST") {
+    return json(await cleanupJunkNoticeDrafts(env));
   }
 
   if (path === "admin/nu-notices/fetch" && request.method === "POST") {
