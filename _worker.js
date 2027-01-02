@@ -1739,13 +1739,13 @@ function classifyNoticeAudience(rawTitle, rawBody) {
     .replace(/\u09dd/g, "\u09a2\u09bc")
     .toLowerCase();
   const strongTeacher =
-    /কেন্দ্র\s*(তালিকা|সমূহ|সচিব)|পরীক্ষা\s*কেন্দ্র|কলেজ\s*কর্তৃপক্ষ|অধ্যক্ষ|principal|centre\s*list|center\s*list|exam\s*cent(er|re)\s*list/.test(text);
+    /কেন্দ্র\s*সচিব|কলেজ\s*কর্তৃপক্ষ|অধ্যক্ষ|principal/.test(text);
   const teacher =
     /শিক্ষক|teacher|কর্তৃপক্ষ|পরীক্ষক|উত্তরপত্র\s*(মূল্যায়ন|মূল্যায়ন|নিরীক্ষণ)|ইনভিজিলেটর|invigilator|পরীক্ষা\s*কমিটি|কেন্দ্র\s*সচিব/.test(text);
   const strongStudent =
     /রেজাল্ট|ফলাফল|\bresult\b|ফরম\s*(ফিলাপ|পূরণ)|ফর্ম\s*(ফিলাপ|পূরণ)|form\s*fill|ভর্তি|\badmission\b/.test(text);
   const student =
-    /রুটিন|\broutine\b|সময়সূচি|সময়সূচি|প্রবেশপত্র|আসন\s*বিন্যাস|মেধা\s*তালিকা|উপবৃত্তি|ইনকোর্স|মৌখিক\s*পরীক্ষা|ব্যবহারিক\s*পরীক্ষা/.test(text);
+    /রুটিন|\broutine\b|সময়সূচি|সময়সূচি|প্রবেশপত্র|কেন্দ্র\s*তালিকা|আসন\s*বিন্যাস|মেধা\s*তালিকা|ইনকোর্স|পুনঃ?মূল্যায়ন|পুনঃ?মূল্যায়ন|মানোন্নয়ন|মানোন্নয়ন|সনদ|ট্রান্সক্রিপ্ট|রেজিস্ট্রেশন\s*কার্ড\s*সংশোধন/.test(text);
   if (strongTeacher && !strongStudent) return "teacher";
   if (teacher && !strongStudent && !student) return "teacher";
   return "student";
@@ -1870,7 +1870,7 @@ function classifyNotice(rawTitle) {
   let category = "general";
   if (/ভর্তি|মেধা\s*তালিকা|রিলিজ\s*স্লিপ|\badmission\b/.test(lower)) category = "admission";
   else if (/ফলাফল|ফল\s*প্রকাশ|রেজাল্ট|\bresult\b/.test(lower)) category = "result";
-  else if (/রুটিন|সময়সূচি|সময়সূচি|স্থগিত|পরীক্ষার\s*তারিখ|ইনকোর্স\s*পরীক্ষা|\broutine\b|\bschedule\b|postponed/.test(lower)) category = "routine";
+  else if (/রুটিন|সময়সূচি|সময়সূচি|স্থগিত|পরীক্ষার\s*তারিখ|ইনকোর্স\s*পরীক্ষা|কেন্দ্র\s*তালিকা|প্রবেশপত্র|\broutine\b|\bschedule\b|postponed/.test(lower)) category = "routine";
   else if (/ফরম\s*(পূরণ|পূরন|ফিলাপ)|ফর্ম\s*(পূরণ|পূরন|ফিলাপ)|form\s*fill/.test(lower)) category = "form";
   let departmentId = null;
   for (const [id, pattern] of DEPARTMENT_NAME_PATTERNS) {
@@ -1938,14 +1938,16 @@ function cleanNoticeTitle(raw) {
 // Md. 2027-01-02: ONLY student-needed notices become drafts, for
 // Degree/Honours/Master's/Preliminary: admission start/end (incl. merit
 // list / release slip), incourse exam notice, form fill-up start/end,
-// exam routine/date, result notice. Teacher notices, menu/page titles
+// exam routine/date, result, admit card, exam centre list,
+// recheck/re-scrutiny, improvement form, registration-card correction,
+// certificate/transcript. Teacher notices, menu/page titles
 // (Recent News / Notice, Examination Notice, Admission Service,
 // Controller of Examination Office), press releases, centre lists,
 // office orders and old archive notices never become drafts.
 const STUDENT_NOTICE_EXCLUDE = [
   "শিক্ষক", "টিচার", "teacher", "কর্মকর্তা", "অফিস আদেশ", "শোক",
   "টেন্ডার", "tender", "দরপত্র", "নিয়োগ", "নিয়োগ", "সাংস্কৃতিক",
-  "প্রতিযোগিতা", "কেন্দ্র তালিকা", "সাদা উত্তরপত্র", "বিল এন্ট্রি",
+  "প্রতিযোগিতা", "সাদা উত্তরপত্র", "বিল এন্ট্রি",
   "পদোন্নতি", "প্রফেশনাল", "professional", "এমফিল", "পিএইচডি",
   "পিজিডি", "বি.এড", "বিএড", "এলএলবি", "llb", "সেমিস্টার", "semester",
   "অসদুপায়", "অসদুপায়", "শাস্তি", "সমাবর্তন", "convocation",
@@ -1957,7 +1959,7 @@ const STUDENT_NOTICE_EXCLUDE = [
   "amt", "kmt", "fdt", "thm", "aviation", "সমন্বিত", "স্কিল-বেইজড",
   "অন-ক্যাম্পাস", "সোনালী সেবা", "দ্বৈত ভর্তি", "সিলেবাস",
   "কলেজ কর্তৃপক্ষ", "অধ্যক্ষ", "principal", "invigilator", "ইনভিজিলেটর",
-  "রেজিস্ট্রেশন কার্ড",
+  "রেজিস্ট্রেশন কার্ড ইস্যু",
 ];
 const STUDENT_NOTICE_COURSES = [
   "অনার্স", "স্নাতক (সম্মান", "স্নাতক(সম্মান", "সম্মান) শ্রেণি",
@@ -1971,6 +1973,14 @@ const STUDENT_NOTICE_TOPICS = [
   "ফরম পূরণ", "ফরম পূরন", "ফর্ম পূরণ", "ফর্ম পূরন", "ফরম ফিলাপ",
   "রুটিন", "সময়সূচি", "সময়সূচি", "পরীক্ষার তারিখ", "পরীক্ষা স্থগিত",
   "ফলাফল", "ফল প্রকাশ",
+  // Md. approved extra student types 2027-01-02:
+  "প্রবেশপত্র", "কেন্দ্র তালিকা",
+  "পুনঃমূল্যায়ন", "পুনর্মূল্যায়ন", "পুনঃমূল্যায়ন", "পুনর্মূল্যায়ন",
+  "পুনঃনিরীক্ষণ", "পুনর্নিরীক্ষণ", "re-scrutiny", "recheck",
+  "মানোন্নয়ন", "মানোন্নয়ন", "ইমপ্রুভমেন্ট", "improvement",
+  "রেজিস্ট্রেশন কার্ড সংশোধন", "রেজিস্ট্রেশন সংশোধন",
+  "মূল সনদ", "সাময়িক সনদ", "সাময়িক সনদ", "সনদপত্র", "সনদ উত্তোলন",
+  "ট্রান্সক্রিপ্ট", "transcript",
 ];
 function noticePubDateMs(url) {
   const s = String(url || "");
@@ -2014,7 +2024,7 @@ function isStudentNotice(rawTitle, rawUrl, nowMs) {
   if (STUDENT_NOTICE_EXCLUDE.some((k) => lower.includes(k))) return false;
   if (!STUDENT_NOTICE_TOPICS.some((k) => lower.includes(k)) &&
       !/পরীক্ষা[^।]*বিজ্ঞপ্তি/.test(lower)) return false;
-  const strongTopic = /ফরম\s*(পূরণ|পূরন|ফিলাপ)|ফর্ম\s*(পূরণ|পূরন|ফিলাপ)|ফলাফল\s*প্রকাশ|ফল\s*প্রকাশ|রুটিন|ভর্তি\s*বিজ্ঞপ্তি|মেধা\s*তালিকা|ইনকোর্স\s*পরীক্ষা/.test(lower);
+  const strongTopic = /ফরম\s*(পূরণ|পূরন|ফিলাপ)|ফর্ম\s*(পূরণ|পূরন|ফিলাপ)|ফলাফল\s*প্রকাশ|ফল\s*প্রকাশ|রুটিন|ভর্তি\s*বিজ্ঞপ্তি|মেধা\s*তালিকা|ইনকোর্স\s*পরীক্ষা|প্রবেশপত্র|কেন্দ্র\s*তালিকা|পুনঃ?মূল্যায়ন|পুনঃ?মূল্যায়ন|মানোন্নয়ন|মানোন্নয়ন|ট্রান্সক্রিপ্ট/.test(lower);
   if (!STUDENT_NOTICE_COURSES.some((k) => lower.includes(k)) && !strongTopic) return false;
   return true;
 }
@@ -2025,30 +2035,34 @@ async function cleanupJunkNoticeDrafts(env) {
   const rows = await env.DB.prepare(
     "SELECT id, title, source_url, dedupe_key FROM nu_notices WHERE status = 'draft' AND source = 'auto' LIMIT 1000"
   ).all();
-  let kept = 0, deleted = 0;
-  const keptTitles = [];
+  const keptRows = [], junkIds = [];
   for (const row of rows.results || []) {
-    if (isStudentNotice(row.title, row.source_url)) {
-      kept++;
-      keptTitles.push(row.title);
-      const cls = classifyNotice(row.title);
-      await env.DB.prepare(
-        `UPDATE nu_notices SET category = ?, course_id = ?, department_id = ?,
-           year_number = ?, audience_label = 'student' WHERE id = ?`
-      ).bind(cls.category, cls.courseId, cls.departmentId, cls.yearNumber, row.id)
-        .run().catch(() => {});
-    } else {
-      await env.DB.prepare(
-        `INSERT OR IGNORE INTO declined_items (dedupe_key, kind)
-         SELECT dedupe_key, 'nu_notice' FROM nu_notices
-         WHERE id = ? AND dedupe_key IS NOT NULL AND dedupe_key NOT LIKE 'manual:%'`
-      ).bind(row.id).run().catch(() => {});
-      const res = await env.DB.prepare("DELETE FROM nu_notices WHERE id = ?")
-        .bind(row.id).run();
-      if (res.meta?.changes) deleted++;
-    }
+    if (isStudentNotice(row.title, row.source_url)) keptRows.push(row);
+    else junkIds.push(row.id);
   }
-  return { ok: true, kept, deleted, keptTitles };
+  for (const row of keptRows) {
+    const cls = classifyNotice(row.title);
+    await env.DB.prepare(
+      `UPDATE nu_notices SET category = ?, course_id = ?, department_id = ?,
+         year_number = ?, audience_label = 'student' WHERE id = ?`
+    ).bind(cls.category, cls.courseId, cls.departmentId, cls.yearNumber, row.id)
+      .run().catch(() => {});
+  }
+  let deleted = 0;
+  for (let i = 0; i < junkIds.length; i += 50) {
+    const chunk = junkIds.slice(i, i + 50);
+    const marks = chunk.map(() => "?").join(",");
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO declined_items (dedupe_key, kind)
+       SELECT dedupe_key, 'nu_notice' FROM nu_notices
+       WHERE id IN (${marks}) AND dedupe_key IS NOT NULL AND dedupe_key NOT LIKE 'manual:%'`
+    ).bind(...chunk).run().catch(() => {});
+    const res = await env.DB.prepare(
+      `DELETE FROM nu_notices WHERE id IN (${marks})`
+    ).bind(...chunk).run();
+    deleted += res.meta?.changes || 0;
+  }
+  return { ok: true, kept: keptRows.length, deleted, keptTitles: keptRows.map((r) => r.title) };
 }
 
 // Extract notice-like anchors from an HTML page. Pure function (testable).
