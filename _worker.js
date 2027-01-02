@@ -940,6 +940,48 @@ function realDepartmentId(departmentId, subjectCode) {
   const code = String(subjectCode || "").trim();
   return DEGREE_CODE_DEPARTMENTS[code.slice(2, 4)] || dept;
 }
+const DEGREE_CODE_SUBJECT_NAMES = {
+  "10": "বাংলা", "11": "ইংরেজি", "15": "ইতিহাস",
+  "16": "ইসলামের ইতিহাস", "17": "দর্শন", "18": "ইসলামিক স্টাডিজ",
+  "19": "রাষ্ট্রবিজ্ঞান", "20": "সমাজবিজ্ঞান", "21": "সমাজকর্ম",
+  "22": "অর্থনীতি", "23": "মার্কেটিং", "24": "ফিন্যান্স",
+  "25": "হিসাববিজ্ঞান", "26": "ব্যবস্থাপনা", "27": "পদার্থবিজ্ঞান",
+  "28": "রসায়ন", "30": "উদ্ভিদবিজ্ঞান", "31": "প্রাণিবিজ্ঞান",
+  "32": "ভূগোল", "34": "মনোবিজ্ঞান", "37": "গণিত",
+};
+// Md. format rule 2027-01-02: Degree titles FIRST as
+// "ইতিহাস ১ম পত্র — বাংলার ইতিহাস" (subject + পত্র number, dash, paper
+// name) everywhere, never paper-name-only. Compulsory subjects have
+// no পত্র. Unknown পত্র number (132205) stays untouched — a wrong
+// number is worse than none.
+function formatDegreeSubjectTitle(code, rawTitle) {
+  const title = String(rawTitle || "").trim();
+  const c = String(code || "").trim();
+  if (!title || c.length !== 6 || c[0] !== "1") return title;
+  if (["111501", "121101", "131001"].includes(c)) return title;
+  const subject = DEGREE_CODE_SUBJECT_NAMES[c.slice(2, 4)];
+  if (!subject) return title;
+  const year = Number(c[1]);
+  if (!(year >= 1 && year <= 3)) return title;
+  // 111503/111505: history papers shift by one (111501 compulsory).
+  const offset = c === "111503" ? 0 : c === "111505" ? 1
+    : c[5] === "1" ? 0 : c[5] === "3" ? 1 : -1;
+  if (offset < 0) return title;
+  const n = (year - 1) * 2 + offset + 1;
+  const label = ["১ম", "২য়", "৩য়", "৪র্থ", "৫ম", "৬ষ্ঠ"][n - 1];
+  if (!label) return title;
+  const head = subject + " " + label + " পত্র";
+  if (title.startsWith(head + " —")) return title;
+  let paper = title
+    .replace(/^[^—:]+\((?:প্রথম|দ্বিতীয়|তৃতীয়|চতুর্থ|পঞ্চম|ষষ্ঠ|[১-৬](?:ম|য়|র্থ|ষ্ঠ))\s*পত্র\)\s*—\s*/, "")
+    .replace(/^\S+(?:\s+\S+)?\s+[১-৬](?:ম|য়|র্থ|ষ্ঠ)\s*পত্র\s*[:—-]\s*/, "")
+    .trim();
+  if (paper === title &&
+      new RegExp("^" + subject + "\\s+[১-৬](?:ম|য়|র্থ|ষ্ঠ)\\s*পত্র$").test(title)) {
+    paper = "";
+  }
+  return paper && paper !== head ? head + " — " + paper : head;
+}
 function withoutGeneralDepartments(rows) {
   return (rows || []).filter(
     (r) => !String(r?.id ?? r?.department_id ?? "").startsWith("general_"));
@@ -5316,6 +5358,20 @@ async function handleApi(request, env, ctx) {
       : adSettings;
 
     await attachSubjectOfferings(env.DB, subjects.results);
+    // Degree title format everywhere (bootstrap = app + web + V9).
+    const subjectTitleById = new Map();
+    for (const subj of subjects.results || []) {
+      const original = subj.title_bn;
+      subj.title_bn = formatDegreeSubjectTitle(subj.code, original);
+      subjectTitleById.set(String(subj.id), [original, subj.title_bn]);
+    }
+    for (const m of materials.results || []) {
+      const pair = subjectTitleById.get(String(m.subject_id));
+      if (pair && pair[0] && pair[1] !== pair[0] &&
+          String(m.title_bn || "").startsWith(pair[0])) {
+        m.title_bn = pair[1] + String(m.title_bn).slice(pair[0].length);
+      }
+    }
     let appConfig = null;
     try { appConfig = await publicAppConfig(env); } catch { appConfig = null; }
     for (const m of materials.results || []) {
